@@ -200,13 +200,24 @@ func resolveLockFile(opts Options) string {
 		return opts.LockFile
 	}
 
+	var found []string
+
 	for _, name := range LockFiles {
-		if path := filepath.Join(opts.Directory, name); Exists(path) {
-			return path
+		if Exists(filepath.Join(opts.Directory, name)) {
+			found = append(found, name)
 		}
 	}
 
-	return ""
+	if len(found) == 0 {
+		return ""
+	}
+
+	if len(found) > 1 {
+		log.Warn().Str("scanning", found[0]).Strs("skipped", found[1:]).
+			Msg("more than one lock file in the directory - scanning only the first; pass --lock to scan another")
+	}
+
+	return filepath.Join(opts.Directory, found[0])
 }
 
 // assess attaches an assessment to every advisory of every shipped package - those not

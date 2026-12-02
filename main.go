@@ -51,7 +51,7 @@ func main() {
 					},
 					&cli.StringFlag{
 						Name:  "lock",
-						Usage: "lock file (default: the directory's uv.lock, package-lock.json or go.mod)",
+						Usage: "lock file (default: the first of uv.lock, Pipfile.lock, package-lock.json, yarn.lock, go.mod, requirements.txt in the directory)",
 					},
 					&cli.StringFlag{
 						Name:    "coverage",

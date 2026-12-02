@@ -56,6 +56,11 @@ version, deployment and model in the user cache directory, so re-runs are free):
 picard scan -d . --coverage coverage.json --assess
 ```
 
+`picard scan` reads one lock file per directory: the first of `uv.lock`, `Pipfile.lock`,
+`package-lock.json`, `yarn.lock`, `go.mod`, `requirements.txt` that exists. If a directory
+holds more than one, picard warns on stderr naming the one it scanned and the ones it
+skipped; pass `--lock <file>` (or scan a subdirectory) to scan another.
+
 Describe the deployment in `picard.yaml` next to the lock file (or pass `--deployment`).
 State only what you're sure of - anything left out is treated as unknown, never as safe:
 
@@ -129,6 +134,33 @@ picard dependabot -d . --assess --apply-judged        # also the judged ones - r
 Each dismissal carries picard's reason as its comment (Dependabot allows 280 characters),
 so whoever reads the alert later sees why. Alerts on manifests picard can't read yet, or
 whose advisory picard doesn't find at the locked version, are skipped, not dismissed.
+
+### Scorecard code-scanning alerts
+
+`--apply` and `--apply-judged` act on more than Dependabot alerts. If the repository has
+code scanning on, `picard dependabot` also reads its open OpenSSF Scorecard
+"Vulnerabilities" code-scanning alerts (rule `VulnerabilitiesID`), matches the advisories
+each one names to the same verdicts, and `--apply` / `--apply-judged` dismiss them through
+the code-scanning API in the same run, with no separate flag. An alert is dismissed only
+when every advisory it names is dismissible; one that is shipped, exploited (KEV or EPSS),
+or unknown to picard keeps the whole alert open.
+
+- `--apply` dismisses the alerts whose advisories all rest on facts (the same rows the
+  table above marks `--apply`).
+- `--apply-judged` additionally dismisses those that rest on judgement (coverage or a
+  model's assessment). Without it a judged Scorecard alert is only proposed.
+- The code-scanning dismissal reason is `false positive` when every advisory is
+  `not_used`, otherwise `won't fix`, and picard's reasoning is the comment.
+- Run without either flag it is a dry run for these alerts too, and the output lists them
+  under "from Scorecard's Vulnerabilities check".
+- The token needs the `security_events` scope. Without it GitHub answers 403 and picard
+  prints a "Scorecard alerts not read" note instead of failing; with code scanning off
+  (404) there are simply no Scorecard alerts. Scorecard alerts are read open only, so
+  `--state` other than `open` skips them.
+
+The scope comes from the error note in `src/core/codescanning.go` (`PlanScorecard`); the
+flag behaviour is `ApplyScorecard` there, called from `main.go` under the same flags as
+the Dependabot dismissals.
 
 ### Known exploited, likely exploited
 
