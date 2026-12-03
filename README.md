@@ -59,7 +59,12 @@ picard scan -d . --coverage coverage.json --assess
 `picard scan` reads one lock file per directory: the first of `uv.lock`, `Pipfile.lock`,
 `package-lock.json`, `yarn.lock`, `go.mod`, `requirements.txt` that exists. If a directory
 holds more than one, picard warns on stderr naming the one it scanned and the ones it
-skipped; pass `--lock <file>` (or scan a subdirectory) to scan another.
+skipped; pass `--lock <file>` (or scan a subdirectory) to scan another. A directory with none
+of them is an error: `picard scan` prints "has no lock file picard reads ... - nothing to scan"
+on stderr, writes nothing to stdout in any `--format`, and exits non-zero, so a mistyped
+`-d` fails a CI step instead of passing it. The GitHub Action (`action.yml`) does the same for
+each of its `directories`, even with `fail-on: never` (that only excludes findings); it
+annotates the directory, scans the rest and fails at the end.
 
 Describe the deployment in `picard.yaml` next to the lock file (or pass `--deployment`).
 State only what you're sure of - anything left out is treated as unknown, never as safe:
@@ -134,6 +139,8 @@ picard dependabot -d . --assess --apply-judged        # also the judged ones - r
 Each dismissal carries picard's reason as its comment (Dependabot allows 280 characters),
 so whoever reads the alert later sees why. Alerts on manifests picard can't read yet, or
 whose advisory picard doesn't find at the locked version, are skipped, not dismissed.
+
+`--apply` and `--apply-judged` are refused unless `--state` is `open` (the default), so a replay with `--state fixed` or `--state dismissed` stays a dry run and can never overwrite a person's dismissal.
 
 ### Scorecard code-scanning alerts
 
@@ -330,6 +337,14 @@ Undeclared imports - declare them, or removing what brings them in breaks the co
   httpx  via sentence-transformers → huggingface-hub → httpx
 ```
 
+The target is `--platform` (else `platform:` in `picard.yaml`, else `linux`) and `--arch`
+(default `x86_64`). Accepted platforms are `linux`, `windows` and `macos`, in any case, plus
+the aliases `win`, `win32`, `darwin`, `mac`, `macosx` and `osx`; accepted architectures are
+`x86_64` and `arm64`, plus `amd64`, `x64`, `x86-64` and `aarch64`. Anything else fails
+`picard surface` with an error listing these, instead of silently matching no wheel. Only
+`surface` reads `platform` as a wheel target: `scan` and `assess` pass the deployment on as
+free text, so they do not validate it.
+
 Then, per dependency, what it brings in (`cryptography*(42)`: native code, 42 past
 advisories; `pywin32?`: no wheel for the target platform, so probably not installed there)
 and the names the code uses from it.
@@ -420,7 +435,9 @@ The VEX output is a *proposal* to review, not a decision: commit it once you agr
   `reachable` (a call through an interface counts any implementation). It takes a few
   seconds a platform. Without a working `go` command, every required module counts as
   shipped.
-- `--coverage`, `--assess` and `surface` are Python-only for now.
+- `--coverage` (a coverage.py report) is Python-only: `scan` and `surface` reject it for a Go or npm lock, and `dependabot --coverage` ignores it for them.
+- `--assess` works for every lock `scan` reads, but off Python it is degraded: the model gets the shipped/direct-import facts and the advisory, with "no coverage data", so there is no check of the affected functions against what ran (the Go call graph isn't passed to it either).
+- `surface` reads `uv.lock`, `package-lock.json` and `go.mod` (the first of those found, in that order, or the one passed with `--lock`). It does not read `Pipfile.lock`, `yarn.lock` or `requirements.txt`: in a directory with only those, or given one with `--lock`, it fails with `surface supports uv.lock, package-lock.json and go.mod`, naming the unsupported lock it found. A directory holding several locks surfaces the first in that order and logs a warning naming the chosen file and the skipped ones (including a `Pipfile.lock`, `yarn.lock` or `requirements.txt`); pass `--lock` to choose another.
 
 ## Further reading
 

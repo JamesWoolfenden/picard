@@ -97,7 +97,12 @@ type ReportsOptions struct {
 // GatherReports lists the repository's security advisories in state triage and gathers the
 // facts about each. It is read-only. Needs admin or security manager access.
 func GatherReports(gh *GitHub, opts ReportsOptions) ([]PrivateReport, error) {
-	api := fmt.Sprintf("%s/repos/%s", gh.BaseURL, opts.Repo)
+	repoPath, err := githubRepoPath(opts.Repo)
+	if err != nil {
+		return nil, err
+	}
+
+	api := fmt.Sprintf("%s/repos/%s", gh.BaseURL, repoPath)
 
 	all, err := getAll[repoAdvisory](gh, api+"/security-advisories?per_page=100")
 	if err != nil {

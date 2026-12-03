@@ -17,6 +17,43 @@ type Target struct {
 	Python string // "3.12"
 }
 
+// NormalizePlatform maps a user-supplied target OS to linux, windows or macos: case and
+// surrounding spaces are ignored, and darwin, mac, macosx and osx mean macos, win and win32
+// mean windows. An empty value stays empty (the caller picks the default); anything else is
+// an error naming the accepted values, because an unknown OS would otherwise match no wheel
+// and make every native package look unshipped.
+func NormalizePlatform(s string) (string, error) {
+	v := strings.ToLower(strings.TrimSpace(s))
+
+	switch v {
+	case "":
+		return "", nil
+	case "linux", "windows", "macos":
+		return v, nil
+	case "win", "win32":
+		return "windows", nil
+	case "darwin", "mac", "macosx", "osx":
+		return "macos", nil
+	}
+
+	return "", fmt.Errorf("unknown platform %q (use linux, windows or macos; aliases win, win32, darwin, mac, macosx, osx; case is ignored)", s)
+}
+
+// NormalizeArch is NormalizePlatform for the target architecture: x86_64 or arm64, with
+// amd64, x64 and x86-64 meaning x86_64 and aarch64 meaning arm64. Empty means x86_64.
+func NormalizeArch(s string) (string, error) {
+	v := strings.ToLower(strings.TrimSpace(s))
+
+	switch v {
+	case "", "x86_64", "amd64", "x64", "x86-64":
+		return "x86_64", nil
+	case "arm64", "aarch64":
+		return "arm64", nil
+	}
+
+	return "", fmt.Errorf("unknown architecture %q (use x86_64 or arm64; aliases amd64, x64, x86-64, aarch64; case is ignored)", s)
+}
+
 // SurfacePackage is one package a dependency alone brings in.
 type SurfacePackage struct {
 	Name    string `json:"name"`
@@ -397,8 +434,19 @@ func platformFits(platTag string, target Target) bool {
 
 	arches := map[string][]string{
 		"x86_64": {"x86_64", "amd64"},
-		"arm64":  {"aarch64", "arm64", "universal2"},
+		"arm64":  {"aarch64", "arm64"},
 	}[target.Arch]
+
+	// macOS fat binaries carry code for several architectures: universal2 holds x86_64 and
+	// arm64, intel and universal both include x86_64. Only a macOS target can use them.
+	if target.OS == "macos" {
+		switch target.Arch {
+		case "x86_64":
+			arches = append(arches, "universal2", "intel", "universal")
+		case "arm64":
+			arches = append(arches, "universal2")
+		}
+	}
 
 	for _, a := range arches {
 		if strings.Contains(platTag, a) {

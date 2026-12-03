@@ -39,16 +39,28 @@ var goPlatforms = [][3]string{
 // directory is untrusted, so the command is pinned: -mod=readonly on the command line beats
 // any GOFLAGS, and later env entries beat the ambient ones.
 func goListCmd(dir string, p [3]string) *exec.Cmd {
-	cmd := exec.Command("go", "list", "-mod=readonly", "-deps", "-f", "{{.ImportPath}} {{with .Module}}{{.Path}}{{end}}", "./...")
+	return pinnedGoList(dir, p, "{{.ImportPath}} {{with .Module}}{{.Path}}{{end}}")
+}
+
+// pinnedGoList is the one place a `go list -deps` of the untrusted checkout is built, for
+// every caller, so the pins cannot drift apart: goListCmd and goModuleEdges both use it.
+func pinnedGoList(dir string, p [3]string, format string) *exec.Cmd {
+	cmd := exec.Command("go", "list", "-mod=readonly", "-deps", "-f", format, "./...")
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(),
-		"GOOS="+p[0], "GOARCH="+p[1], "CGO_ENABLED="+p[2],
+	cmd.Env = pinnedGoEnv(p[0], p[1], p[2])
+
+	return cmd
+}
+
+// pinnedGoEnv is the environment for any go tooling run on the untrusted checkout, for one
+// platform. Later entries beat the ambient ones.
+func pinnedGoEnv(goos, goarch, cgo string) []string {
+	return append(os.Environ(),
+		"GOOS="+goos, "GOARCH="+goarch, "CGO_ENABLED="+cgo,
 		"GOWORK=off", // ignore a go.work in or above the checkout
 		// GOTOOLCHAIN is left alone: pinning it to local makes go list fail on every repo
 		// that needs a newer Go than the installed one, which is common.
 	)
-
-	return cmd
 }
 
 // goListDeps lists what the non-test build compiles in across goPlatforms - modules and
@@ -367,6 +379,11 @@ func ScanGoImportPaths(root string, lock *Lock) (map[string][]string, error) {
 	return imported, err
 }
 
+// moduleEdgesCmd is the pinned `go list -deps` goModuleEdges runs for one platform.
+func moduleEdgesCmd(dir string, p [3]string) *exec.Cmd {
+	return pinnedGoList(dir, p, `{{.ImportPath}}|{{with .Module}}{{.Path}}{{end}}|{{join .Imports " "}}`)
+}
+
 // goModuleEdges lists which module imports which among the packages the non-test build
 // compiles in, taking the union across goPlatforms (a build tag can add an edge on one
 // platform only). The standard library is left out. A variable so tests can stand in for it.
@@ -386,12 +403,7 @@ var goModuleEdges = func(dir string) (map[string][]string, error) {
 		go func() {
 			defer wg.Done()
 
-			cmd := exec.Command("go", "list", "-deps", "-f",
-				`{{.ImportPath}}|{{with .Module}}{{.Path}}{{end}}|{{join .Imports " "}}`, "./...")
-			cmd.Dir = dir
-			cmd.Env = append(os.Environ(), "GOOS="+p[0], "GOARCH="+p[1], "CGO_ENABLED="+p[2])
-
-			out, err := cmd.Output()
+			out, err := moduleEdgesCmd(dir, p).Output()
 			results[i] = result{out, err}
 		}()
 	}

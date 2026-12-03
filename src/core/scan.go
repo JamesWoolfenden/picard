@@ -31,6 +31,45 @@ type Options struct {
 	Intel *Intel
 }
 
+// coverageApplies reports whether a lock file can be scanned with a coverage.py report: every
+// kind Scan reads except go.mod and the npm locks (package-lock.json, yarn.lock), which it
+// rejects. Keep in step with Scan's switch.
+func coverageApplies(lockFile string) bool {
+	switch filepath.Base(lockFile) {
+	case "go.mod", "package-lock.json", "yarn.lock":
+		return false
+	}
+
+	return true
+}
+
+// dropUnusableCoverage clears opts.Coverage when the lock opts will scan can't use it, so a
+// multi-lock run given --coverage for its Python lock still scans the Go and npm ones. The
+// lock is opts.LockFile, else the one resolveLockFile would pick (without its warning).
+func dropUnusableCoverage(opts Options) Options {
+	if opts.Coverage == "" {
+		return opts
+	}
+
+	lock := opts.LockFile
+
+	if lock == "" {
+		for _, name := range LockFiles {
+			if Exists(filepath.Join(opts.Directory, name)) {
+				lock = name
+
+				break
+			}
+		}
+	}
+
+	if lock != "" && !coverageApplies(lock) {
+		opts.Coverage = ""
+	}
+
+	return opts
+}
+
 // assessConcurrency bounds parallel assessment requests.
 const assessConcurrency = 4
 

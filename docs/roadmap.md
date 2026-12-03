@@ -44,7 +44,7 @@ stack.
   function-level from govulncheck's call graph. Still to do: the toolchain version the build
   actually uses (Dockerfile `FROM golang:`, CI `setup-go`) rather than go.mod's minimum, and
   govulncheck on pull requests' go.mod (it analyses the checkout's own).
-- npm: coverage evidence (v8 / vitest coverage), `surface`, and `npm audit`-style fix paths. Basic `scan` of `package-lock.json` is done.
+- npm: coverage evidence (v8 / vitest coverage) and `npm audit`-style fix paths. `scan` and `surface` of `package-lock.json` are done.
 
 ## Platform markers
 

@@ -1,10 +1,14 @@
 package core
 
 import (
+	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
+	"slices"
 	"sort"
+	"strings"
+
+	"github.com/rs/zerolog/log"
 )
 
 // SurfaceOptions configures a surface analysis.
@@ -20,22 +24,70 @@ type SurfaceOptions struct {
 	Decisions []Decision
 }
 
+// surfaceLocks are the locks surface reads, in the order it looks for them.
+var surfaceLocks = []string{"uv.lock", "package-lock.json", "go.mod"}
+
+const surfaceSupports = "surface supports uv.lock, package-lock.json and go.mod"
+
+// resolveSurfaceLock is the lock surface reads: the one given, else the first of
+// surfaceLocks in the directory. A directory with none, or a given lock of a kind scan
+// reads but surface does not, is an explicit error naming what was found.
+func resolveSurfaceLock(opts SurfaceOptions) (string, error) {
+	if opts.LockFile != "" {
+		base := filepath.Base(opts.LockFile)
+
+		// Any other name is still read as a uv.lock, so a renamed uv lock keeps working.
+		if base != "uv.lock" && isScanOnlyLock(base) {
+			return "", fmt.Errorf("%s: %s, and %s is a lock that scan reads but surface does not", opts.LockFile, surfaceSupports, base)
+		}
+
+		return opts.LockFile, nil
+	}
+
+	var found []string
+
+	for _, name := range surfaceLocks {
+		if Exists(filepath.Join(opts.Directory, name)) {
+			found = append(found, name)
+		}
+	}
+
+	var others []string
+
+	for _, name := range LockFiles {
+		if !slices.Contains(surfaceLocks, name) && Exists(filepath.Join(opts.Directory, name)) {
+			others = append(others, name)
+		}
+	}
+
+	if len(found) == 0 {
+		msg := surfaceSupports + ", found none in " + opts.Directory
+
+		if len(others) > 0 {
+			msg += "; found " + strings.Join(others, ", ") + ", which scan reads but surface does not"
+		}
+
+		return "", errors.New(msg)
+	}
+
+	if skipped := append(found[1:], others...); len(skipped) > 0 {
+		log.Warn().Str("surfacing", found[0]).Strs("skipped", skipped).
+			Msg("more than one lock file in the directory - surfacing only the first; pass --lock to surface another")
+	}
+
+	return filepath.Join(opts.Directory, found[0]), nil
+}
+
+// isScanOnlyLock: a lock file name scan reads that surface does not.
+func isScanOnlyLock(base string) bool {
+	return (slices.Contains(LockFiles, base) && !slices.Contains(surfaceLocks, base)) || IsRequirementsFile(base)
+}
+
 // AnalyzeProjectSurface runs the surface analysis against a project directory.
 func AnalyzeProjectSurface(opts SurfaceOptions) (*SurfaceReport, error) {
-	lockFile := opts.LockFile
-	if lockFile == "" {
-		lockFile = filepath.Join(opts.Directory, "uv.lock")
-
-		// uv.lock first, then whichever of the other locks the directory has.
-		for _, name := range []string{"package-lock.json", "go.mod"} {
-			if _, err := os.Stat(lockFile); err == nil {
-				break
-			}
-
-			if _, err := os.Stat(filepath.Join(opts.Directory, name)); err == nil {
-				lockFile = filepath.Join(opts.Directory, name)
-			}
-		}
+	lockFile, err := resolveSurfaceLock(opts)
+	if err != nil {
+		return nil, err
 	}
 
 	switch filepath.Base(lockFile) {

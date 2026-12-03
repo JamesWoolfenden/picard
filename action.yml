@@ -51,7 +51,15 @@ runs:
         while IFS= read -r dir; do
           [ -z "$dir" ] && continue
           echo "::group::picard scan $dir"
-          picard scan -d "$dir" | tee -a "$GITHUB_STEP_SUMMARY"
+          # A scan that cannot run (no lock file in the directory, usually a typo) fails the step
+          # even with fail-on: never, which only excludes findings. Keep going over the other
+          # directories and exit non-zero at the end.
+          if ! picard scan -d "$dir" | tee -a "$GITHUB_STEP_SUMMARY"; then
+            echo "::error title=picard ($dir)::scan failed - is there a lock file picard reads in this directory? See the log above."
+            status=1
+            echo "::endgroup::"
+            continue
+          fi
           if [ -n "$gate" ]; then
             hits=$(picard scan -d "$dir" -f json | jq -r --arg g "$gate" \
               '.findings[]? | select(.verdict | test("^(" + $g + ")$")) | "\(.package) \(.version) \(.verdict) fix: \(.fix_version // "none")"')

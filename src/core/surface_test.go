@@ -254,6 +254,36 @@ func TestBestWheel(t *testing.T) {
 	}
 }
 
+// A universal2 macOS wheel is a fat binary holding x86_64 and arm64 code, so it fits both
+// targets; an arm64-only wheel must still not fit x86_64, and no macOS wheel fits linux.
+func TestBestWheelMacFatBinaries(t *testing.T) {
+	cases := []struct {
+		name   string
+		wheel  string
+		target Target
+		fits   bool
+	}{
+		{"universal2 on x86_64", "numpy-2.0.0-cp312-cp312-macosx_10_9_universal2.whl", Target{OS: "macos", Arch: "x86_64", Python: "3.12"}, true},
+		{"universal2 on arm64", "numpy-2.0.0-cp312-cp312-macosx_10_9_universal2.whl", Target{OS: "macos", Arch: "arm64", Python: "3.12"}, true},
+		{"universal2 on linux x86_64", "numpy-2.0.0-cp312-cp312-macosx_10_9_universal2.whl", Target{OS: "linux", Arch: "x86_64", Python: "3.12"}, false},
+		{"universal2 on linux arm64", "numpy-2.0.0-cp312-cp312-macosx_10_9_universal2.whl", Target{OS: "linux", Arch: "arm64", Python: "3.12"}, false},
+		{"arm64-only on x86_64", "numpy-2.0.0-cp312-cp312-macosx_11_0_arm64.whl", Target{OS: "macos", Arch: "x86_64", Python: "3.12"}, false},
+		{"x86_64-only on arm64", "numpy-2.0.0-cp312-cp312-macosx_10_9_x86_64.whl", Target{OS: "macos", Arch: "arm64", Python: "3.12"}, false},
+		{"intel on x86_64", "pkg-1-cp312-cp312-macosx_10_6_intel.whl", Target{OS: "macos", Arch: "x86_64", Python: "3.12"}, true},
+		{"intel on arm64", "pkg-1-cp312-cp312-macosx_10_6_intel.whl", Target{OS: "macos", Arch: "arm64", Python: "3.12"}, false},
+		{"universal on x86_64", "pkg-1-cp312-cp312-macosx_10_6_universal.whl", Target{OS: "macos", Arch: "x86_64", Python: "3.12"}, true},
+		{"universal on arm64", "pkg-1-cp312-cp312-macosx_10_6_universal.whl", Target{OS: "macos", Arch: "arm64", Python: "3.12"}, false},
+		{"universal2 under a linux tag", "pkg-1-cp312-cp312-manylinux_2_17_universal2.whl", Target{OS: "linux", Arch: "arm64", Python: "3.12"}, false},
+	}
+
+	for _, c := range cases {
+		_, ok := bestWheel([]Wheel{{Filename: c.wheel, Size: 1}}, c.target)
+		if ok != c.fits {
+			t.Errorf("%s: bestWheel(%s, %+v) fits = %v, want %v", c.name, c.wheel, c.target, ok, c.fits)
+		}
+	}
+}
+
 func TestImportedNamesHandlesParensAliasesAndComments(t *testing.T) {
 	root := t.TempDir()
 	write(t, filepath.Join(root, "app.py"),

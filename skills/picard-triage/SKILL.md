@@ -160,7 +160,8 @@ These are the ones worth merging. For each:
 
 For the package going from major X to Y:
 1. Find what the project uses from it - imports and names (`picard surface -d <dir>` lists
-   names used per dependency for Python; grep imports for npm).
+   the names or import paths used per dependency for uv.lock, package-lock.json and go.mod
+   projects; for Pipfile.lock, yarn.lock or requirements.txt, grep imports).
 2. Read the release notes / changelog / migration guide between the two versions (GitHub
    releases via `gh release list -R <repo>` / `gh api`, or the package's changelog). Note
    every breaking change that touches a name the project uses.

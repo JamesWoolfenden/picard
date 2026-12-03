@@ -76,7 +76,12 @@ var prTitleRe = regexp.MustCompile(`(?i)^(?:[\w-]+(?:\([^)]*\))?!?:\s*)?(?:bump|
 // TriagePRs reads each Dependabot PR: which lock files it changes, and - scanning the lock
 // at the PR's base and head - which advisories it removes or adds.
 func TriagePRs(gh *GitHub, repo, dir string, prs []PullRequest, scan Options) ([]PRTriage, error) {
-	api := fmt.Sprintf("%s/repos/%s", gh.BaseURL, repo)
+	repoPath, err := githubRepoPath(repo)
+	if err != nil {
+		return nil, err
+	}
+
+	api := fmt.Sprintf("%s/repos/%s", gh.BaseURL, repoPath)
 
 	// Every scan is lock facts only - no coverage, no assessment.
 	scan.Coverage, scan.Assessor = "", nil
@@ -525,35 +530,59 @@ func majorOf(v string) string {
 	return v
 }
 
-// checks summarizes a commit's check runs: passing, failing, pending or none.
-func (g *GitHub) checks(api, sha string) string {
-	var runs struct {
-		CheckRuns []struct {
-			Status     string `json:"status"`
-			Conclusion string `json:"conclusion"`
-		} `json:"check_runs"`
-	}
+// maxCheckPages caps how many pages of 100 check runs checks reads, so a total_count the server
+// never satisfies cannot loop for ever. Hitting it with runs still unread gives "unknown".
+const maxCheckPages = 10
 
-	if sha == "" || g.getJSON(fmt.Sprintf("%s/commits/%s/check-runs?per_page=100", api, sha), &runs) != nil {
+// checks summarizes a commit's check runs: passing, failing, pending, none or unknown. It reads
+// every page up to total_count; a failing run on any page wins, and if fewer runs than total_count
+// could be read (an error, an empty page, or the page cap) and none failed, the answer is
+// "unknown" rather than a "passing" or "pending" that unread runs could contradict.
+func (g *GitHub) checks(api, sha string) string {
+	if sha == "" {
 		return "unknown"
 	}
 
-	if len(runs.CheckRuns) == 0 {
-		return "none"
-	}
+	result, read := "passing", 0
 
-	result := "passing"
+	for page := 1; page <= maxCheckPages; page++ {
+		var runs struct {
+			TotalCount int `json:"total_count"`
+			CheckRuns  []struct {
+				Status     string `json:"status"`
+				Conclusion string `json:"conclusion"`
+			} `json:"check_runs"`
+		}
 
-	for _, r := range runs.CheckRuns {
-		switch {
-		case r.Status != "completed":
-			result = "pending"
-		case r.Conclusion == "failure" || r.Conclusion == "timed_out" || r.Conclusion == "cancelled":
-			return "failing"
+		if g.getJSON(fmt.Sprintf("%s/commits/%s/check-runs?per_page=100&page=%d", api, sha, page), &runs) != nil {
+			return "unknown"
+		}
+
+		if page == 1 && len(runs.CheckRuns) == 0 && runs.TotalCount == 0 {
+			return "none"
+		}
+
+		for _, r := range runs.CheckRuns {
+			switch {
+			case r.Status != "completed":
+				result = "pending"
+			case r.Conclusion == "failure" || r.Conclusion == "timed_out" || r.Conclusion == "cancelled":
+				return "failing"
+			}
+		}
+
+		read += len(runs.CheckRuns)
+
+		if read >= runs.TotalCount {
+			return result
+		}
+
+		if len(runs.CheckRuns) == 0 {
+			return "unknown"
 		}
 	}
 
-	return result
+	return "unknown"
 }
 
 // raw GETs a file's raw contents from the contents API.

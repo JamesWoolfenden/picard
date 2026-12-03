@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	neturl "net/url"
 	"os"
 	"os/exec"
 	"regexp"
@@ -132,11 +133,53 @@ func ParseRemote(url string) (Remote, bool) {
 	}
 
 	path := strings.TrimSuffix(strings.TrimSuffix(m[2], "/"), ".git")
-	if !strings.Contains(path, "/") {
+	host := strings.ToLower(m[1])
+
+	if ValidRepoPath(host, path) != nil {
 		return Remote{}, false
 	}
 
-	return Remote{Host: strings.ToLower(m[1]), Path: path}, true
+	return Remote{Host: host, Path: path}, true
+}
+
+// repoSegmentRe is one path segment of a repository: the characters GitHub and GitLab names
+// are made of, and nothing that could change a request URL.
+var repoSegmentRe = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+
+// ValidRepoPath checks a repository path that came from an origin remote or --repo before it
+// is put into a URL that carries a token. GitHub (github.com) needs exactly owner/name;
+// other hosts (GitLab) allow group/.../project, two or more segments. Each segment is limited
+// to letters, digits, '.', '_' and '-', and may not be '.' or '..' or empty, so the path
+// cannot hold '?', '#', '%', whitespace, control characters or backslashes.
+func ValidRepoPath(host, path string) error {
+	segments := strings.Split(path, "/")
+
+	if host == "github.com" && len(segments) != 2 || len(segments) < 2 {
+		return fmt.Errorf("repository path %q: want owner/name for GitHub, group/.../project for GitLab", path)
+	}
+
+	for _, s := range segments {
+		if s == "." || s == ".." || !repoSegmentRe.MatchString(s) {
+			return fmt.Errorf("repository path %q: segment %q may only hold letters, digits, '.', '_' and '-' and must not be empty, '.' or '..'", path, s)
+		}
+	}
+
+	return nil
+}
+
+// githubRepoPath is a GitHub owner/name checked by ValidRepoPath and escaped per segment,
+// ready to follow "/repos/" in a request URL.
+func githubRepoPath(repo string) (string, error) {
+	if err := ValidRepoPath("github.com", repo); err != nil {
+		return "", err
+	}
+
+	segments := strings.Split(repo, "/")
+	for i, s := range segments {
+		segments[i] = neturl.PathEscape(s)
+	}
+
+	return strings.Join(segments, "/"), nil
 }
 
 // RemoteFromGit is a checkout's origin remote.
@@ -148,7 +191,7 @@ func RemoteFromGit(dir string) (Remote, error) {
 
 	r, ok := ParseRemote(string(out))
 	if !ok {
-		return Remote{}, fmt.Errorf("can't read origin remote %q of %s - pass --repo", strings.TrimSpace(string(out)), dir)
+		return Remote{}, fmt.Errorf("can't read origin remote %q of %s (not an owner/name or group/.../project path of safe characters) - pass --repo", strings.TrimSpace(string(out)), dir)
 	}
 
 	return r, nil

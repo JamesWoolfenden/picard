@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -104,6 +105,52 @@ func TestPlanAndApplyScorecard(t *testing.T) {
 
 	if len(dismissed) != 1 || dismissed[0] != "/repos/o/r/code-scanning/alerts/28 false positive" || !plan.Decisions[0].Applied {
 		t.Errorf("dismissed = %v", dismissed)
+	}
+}
+
+// --coverage is for the Python lock only: a Scorecard alert pointing at an npm lock is still
+// decided, not turned into a "scan failed" skip, while the Python lock uses the report.
+func TestPlanScorecardCoverageAppliesOnlyToLocksThatSupportIt(t *testing.T) {
+	root := t.TempDir()
+
+	writeFiles(t, root, map[string]string{
+		"py/uv.lock":            planPyLock,
+		"web/package-lock.json": planLock,
+		"web/src/index.js":      `import pad from 'left-pad';`,
+		"cov.json":              planCoverage,
+	})
+
+	alert := func(number int, lock string) map[string]any {
+		return map[string]any{
+			"number": number, "tool": map[string]string{"name": "Scorecard"}, "rule": map[string]string{"id": "VulnerabilitiesID"},
+			"most_recent_instance": map[string]any{
+				"message":  map[string]string{"text": "Project is vulnerable to: CVE-2026-0001"},
+				"location": map[string]string{"path": lock},
+			},
+		}
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode([]map[string]any{alert(1, "py/uv.lock"), alert(2, "web/package-lock.json")})
+	}))
+	defer server.Close()
+
+	plan, err := PlanScorecard(&GitHub{BaseURL: server.URL, Client: server.Client()}, DependabotOptions{
+		Repo: "o/r", Directory: root,
+		Scan: Options{OSV: planOSV(t), Coverage: filepath.Join(root, "cov.json")},
+	})
+	if err != nil || len(plan.Decisions) != 2 {
+		t.Fatalf("plan %+v, err %v", plan, err)
+	}
+
+	py, npm := plan.Decisions[0], plan.Decisions[1]
+
+	if strings.HasPrefix(npm.Reason, "scan failed") || len(npm.Advisories) != 1 || npm.Advisories[0].Verdict != VerdictReachable {
+		t.Errorf("npm alert = %+v, want a real verdict (reachable), not a coverage skip", npm)
+	}
+
+	if len(py.Advisories) != 1 || py.Advisories[0].Verdict != VerdictNotExecuted {
+		t.Errorf("python alert = %+v, want not-executed: the coverage report must still be used for the Python lock", py)
 	}
 }
 

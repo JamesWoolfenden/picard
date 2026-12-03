@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+
+	"github.com/rs/zerolog/log"
 )
 
 // Assessment is what reading an advisory (and its fix) says it's about, and whether this
@@ -58,14 +60,81 @@ type CachedAssessor struct {
 	entries map[string]*Assessment
 }
 
-// DefaultCachePath is the per-user assessment cache.
+// DefaultCachePath is the per-user assessment cache. It is empty when there is no user
+// cache directory: the cache is never put in a shared directory such as the temp dir,
+// where another local user could plant entries. A CachedAssessor with an empty Path
+// does not cache.
 func DefaultCachePath() string {
 	dir, err := os.UserCacheDir()
 	if err != nil {
-		dir = os.TempDir()
+		return ""
 	}
 
 	return filepath.Join(dir, "picard", "assessments.json")
+}
+
+// load reads the cache file into c.entries. A missing file is normal; an unreadable or
+// corrupt one is warned about and the cache starts empty (the next save replaces it).
+func (c *CachedAssessor) load() {
+	c.entries = map[string]*Assessment{}
+
+	if c.Path == "" {
+		return
+	}
+
+	data, err := os.ReadFile(c.Path)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			log.Warn().Err(err).Str("path", c.Path).Msg("can't read the assessment cache - starting empty")
+		}
+
+		return
+	}
+
+	if err := json.Unmarshal(data, &c.entries); err != nil || c.entries == nil {
+		log.Warn().Err(err).Str("path", c.Path).Msg("assessment cache is corrupt - starting empty and replacing it")
+
+		c.entries = map[string]*Assessment{}
+	}
+}
+
+// save writes the cache to a temp file in the same directory and renames it over the
+// cache, so a crash never leaves a truncated cache. Two picard processes saving at once
+// can still race on the rename: the last writer wins and the other's entries are lost.
+func (c *CachedAssessor) save() error {
+	if c.Path == "" {
+		return nil
+	}
+
+	data, err := json.MarshalIndent(c.entries, "", "  ")
+	if err != nil {
+		return err
+	}
+
+	dir := filepath.Dir(c.Path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+
+	tmp, err := os.CreateTemp(dir, "assessments-*.tmp")
+	if err != nil {
+		return err
+	}
+
+	_, err = tmp.Write(data)
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+
+	if err == nil {
+		err = os.Rename(tmp.Name(), c.Path)
+	}
+
+	if err != nil {
+		_ = os.Remove(tmp.Name())
+	}
+
+	return err
 }
 
 func (c *CachedAssessor) key(in AssessInput) string {
@@ -79,10 +148,7 @@ func (c *CachedAssessor) ID() string { return c.Inner.ID() }
 func (c *CachedAssessor) Assess(ctx context.Context, in AssessInput) (*Assessment, error) {
 	c.mu.Lock()
 	if c.entries == nil {
-		c.entries = map[string]*Assessment{}
-		if data, err := os.ReadFile(c.Path); err == nil {
-			_ = json.Unmarshal(data, &c.entries)
-		}
+		c.load()
 	}
 
 	if a, ok := c.entries[c.key(in)]; ok {
@@ -102,13 +168,8 @@ func (c *CachedAssessor) Assess(ctx context.Context, in AssessInput) (*Assessmen
 
 	c.entries[c.key(in)] = a
 
-	data, err := json.MarshalIndent(c.entries, "", "  ")
-	if err != nil {
-		return a, nil
-	}
-
-	if err := os.MkdirAll(filepath.Dir(c.Path), 0o755); err == nil {
-		_ = os.WriteFile(c.Path, data, 0o600)
+	if err := c.save(); err != nil {
+		log.Warn().Err(err).Str("path", c.Path).Msg("can't write the assessment cache - the answer is used but not saved")
 	}
 
 	return a, nil

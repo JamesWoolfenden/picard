@@ -92,7 +92,7 @@ func PlanDependabot(gh *GitHub, opts DependabotOptions) ([]AlertDecision, error)
 		scan.LockFile = lock
 		scan.Directory = filepath.Join(opts.Directory, filepath.FromSlash(path.Dir(manifestOf(byLock[lock][0]))))
 
-		report, err := Scan(scan)
+		report, err := Scan(dropUnusableCoverage(scan))
 		if err != nil {
 			for _, a := range byLock[lock] {
 				decisions = append(decisions, AlertDecision{Alert: a, Action: ActionSkip, Reason: "scan failed: " + err.Error()})
@@ -315,15 +315,45 @@ func contains(items []string, want string) bool {
 	return false
 }
 
+// CheckApplyState refuses dismissing alerts from a replayed state. --apply and
+// --apply-judged only make sense for open alerts: a fixed or dismissed alert is past
+// tense, and PATCHing a dismissed one would overwrite a person's reason and comment.
+// Dry runs are fine in any state. An empty state means the default, open.
+func CheckApplyState(state string, apply, applyJudged bool) error {
+	if state == "" || state == "open" {
+		return nil
+	}
+
+	flag := ""
+
+	switch {
+	case apply:
+		flag = "--apply"
+	case applyJudged:
+		flag = "--apply-judged"
+	default:
+		return nil
+	}
+
+	return fmt.Errorf("%s needs --state open, not %q: dismissing replayed fixed or dismissed alerts is undefined and could overwrite a person's dismissal (dry runs work in any state)", flag, state)
+}
+
 // ApplyDecisions dismisses the alerts proposed for dismissal - only those resting on facts
-// unless judged is set - and marks them Applied. Returns the first error, having still
-// tried the rest.
+// unless judged is set - and marks them Applied. Alerts known not to be open are skipped,
+// never PATCHed. Returns the first error, having still tried the rest.
 func ApplyDecisions(gh *GitHub, repo string, decisions []AlertDecision, judged bool) error {
 	var firstErr error
 
 	for i := range decisions {
 		d := &decisions[i]
 		if d.Action != ActionDismiss || (d.Judged && !judged) {
+			continue
+		}
+
+		if d.Alert.State != "" && d.Alert.State != "open" {
+			d.Action = ActionSkip
+			d.Reason = fmt.Sprintf("not dismissed: alert is %s, only open alerts are dismissed", d.Alert.State)
+
 			continue
 		}
 

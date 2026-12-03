@@ -385,6 +385,12 @@ func (o *OSV) History(ecosystem string, names []string) (map[string][]PastAdviso
 	return history, nil
 }
 
+// maxOSVHistoryPages caps the rounds of paging historyIDs makes (each round fetches one page
+// for every package still paging). A querybatch page holds up to 1000 ids, so 100 pages is
+// 100,000 advisories against one package: far beyond any real package. A variable so tests can
+// lower it.
+var maxOSVHistoryPages = 100
+
 // historyIDs lists the ids OSV has against each package, at any version.
 func (o *OSV) historyIDs(ecosystem string, names []string) (map[string][]string, error) {
 	type pkgQuery struct {
@@ -405,8 +411,19 @@ func (o *OSV) historyIDs(ecosystem string, names []string) (map[string][]string,
 		owner[i] = n
 	}
 
-	// A package with a long history pages its results; keep asking for the next page.
-	for len(pending) > 0 {
+	// A package with a long history pages its results; keep asking for the next page, but
+	// fail (never return a partial history) if a package's token repeats or the pages run past
+	// maxOSVHistoryPages.
+	type seenToken struct{ pkg, token string }
+
+	seen := map[seenToken]bool{}
+
+	for round := 0; len(pending) > 0; round++ {
+		if round >= maxOSVHistoryPages {
+			return nil, fmt.Errorf("listing OSV history for %s: %s still has more pages after %d; refusing to follow further",
+				ecosystem, owner[0], maxOSVHistoryPages)
+		}
+
 		var batch struct {
 			Results []struct {
 				Vulns []struct {
@@ -434,6 +451,13 @@ func (o *OSV) historyIDs(ecosystem string, names []string) (map[string][]string,
 			}
 
 			if r.NextPageToken != "" {
+				key := seenToken{owner[i], r.NextPageToken}
+				if seen[key] {
+					return nil, fmt.Errorf("listing OSV history for %s: %s returned page token %q twice", ecosystem, owner[i], r.NextPageToken)
+				}
+
+				seen[key] = true
+
 				q := pending[i]
 				q.PageToken = r.NextPageToken
 				next = append(next, q)

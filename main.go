@@ -75,9 +75,9 @@ func main() {
 
 					var noLock *core.NoLockFileError
 					if errors.As(err, &noLock) {
-						fmt.Fprintln(os.Stderr, noLock.Error()+" - nothing to scan")
-
-						return nil
+						// An error, not a clean result: a mistyped directory must fail a CI gate.
+						// Nothing is written to stdout, whatever --format says.
+						return fmt.Errorf("%w - nothing to scan", noLock)
 					}
 
 					if err != nil {
@@ -111,13 +111,17 @@ func main() {
 					&cli.StringFlag{Name: "repo", Usage: "GitHub owner/name, or a GitLab project URL (default: the checkout's origin remote)"},
 					&cli.StringFlag{Name: "state", Usage: "alerts to process: open, fixed, dismissed (fixed + --lock replays past alerts)", Value: "open"},
 					&cli.StringFlag{Name: "lock", Usage: "use this lock file for every alert instead of the checkout's (replaying past alerts)"},
-					&cli.StringFlag{Name: "coverage", Aliases: []string{"c"}, Usage: "coverage.py JSON report for the Python lock"},
+					&cli.StringFlag{Name: "coverage", Aliases: []string{"c"}, Usage: "coverage.py JSON report for the Python lock; applies to Python locks only and is ignored for Go and npm locks"},
 					&cli.BoolFlag{Name: "prs", Usage: "also read each open Dependabot PR: which advisories its lock change removes or adds, CI, major bumps"},
 					&cli.BoolFlag{Name: "apply", Usage: "dismiss alerts whose verdict rests on facts alone (not shipped)"},
 					&cli.BoolFlag{Name: "apply-judged", Usage: "also dismiss alerts whose verdict rests on coverage or a model's assessment"},
 					&cli.StringFlag{Name: "format", Aliases: []string{"f"}, Usage: "output format: table or json", Value: "table"},
 				}, assessFlags...),
 				Action: func(c *cli.Context) error {
+					if err := core.CheckApplyState(c.String("state"), c.Bool("apply"), c.Bool("apply-judged")); err != nil {
+						return err
+					}
+
 					remote, err := dependabotRemote(c)
 					if err != nil {
 						return err
@@ -273,10 +277,10 @@ func main() {
 				UsageText: "picard surface -d . [--coverage coverage.json] [--format table|json]",
 				Flags: []cli.Flag{
 					&cli.StringFlag{Name: "directory", Aliases: []string{"d"}, Usage: "project directory", Value: "."},
-					&cli.StringFlag{Name: "lock", Usage: "lock file (default: uv.lock, else package-lock.json, else go.mod)"},
+					&cli.StringFlag{Name: "lock", Usage: "lock file: uv.lock, package-lock.json or go.mod (default: the first of those in the directory, in that order; Pipfile.lock, yarn.lock and requirements.txt are not supported)"},
 					&cli.StringFlag{Name: "coverage", Aliases: []string{"c"}, Usage: "coverage.py JSON report, for functions actually called"},
-					&cli.StringFlag{Name: "platform", Usage: "target OS: linux, windows or macos (default: picard.yaml's, else linux)"},
-					&cli.StringFlag{Name: "arch", Usage: "target architecture: x86_64 or arm64", Value: "x86_64"},
+					&cli.StringFlag{Name: "platform", Usage: "target OS: linux, windows or macos, any case; also win, darwin, mac, osx (default: picard.yaml's, else linux)"},
+					&cli.StringFlag{Name: "arch", Usage: "target architecture: x86_64 or arm64, any case; also amd64, x64, aarch64", Value: "x86_64"},
 					&cli.StringFlag{Name: "python", Usage: "target Python, e.g. 3.12 (default: the lock's requires-python minimum)"},
 					&cli.BoolFlag{Name: "no-history", Usage: "skip looking up each package's past advisories"},
 					&cli.BoolFlag{Name: "detail", Usage: "list the packages of every dependency, not just the bigger ones"},
@@ -290,13 +294,25 @@ func main() {
 						return err // a picard.yaml that exists but is wrong should not be ignored
 					}
 
-					platform := c.String("platform")
+					platform, err := core.NormalizePlatform(c.String("platform"))
+					if err != nil {
+						return fmt.Errorf("--platform: %w", err)
+					}
+
 					if platform == "" {
 						platform = "linux"
 
 						if d != nil && d.Platform != "" {
-							platform = d.Platform
+							platform, err = core.NormalizePlatform(d.Platform)
+							if err != nil {
+								return fmt.Errorf("%s: platform: %w", filepath.Join(dir, "picard.yaml"), err)
+							}
 						}
+					}
+
+					arch, err := core.NormalizeArch(c.String("arch"))
+					if err != nil {
+						return fmt.Errorf("--arch: %w", err)
 					}
 
 					var decisions []core.Decision
@@ -308,7 +324,7 @@ func main() {
 						Directory: dir,
 						LockFile:  c.String("lock"),
 						Coverage:  c.String("coverage"),
-						Target:    core.Target{OS: platform, Arch: c.String("arch"), Python: c.String("python")},
+						Target:    core.Target{OS: platform, Arch: arch, Python: c.String("python")},
 						History:   !c.Bool("no-history"),
 						Decisions: decisions,
 					})
@@ -400,7 +416,11 @@ func scanOptions(c *cli.Context) (core.Options, error) {
 
 		var assessor core.Assessor = core.NewClaudeAssessor(c.String("model"))
 		if !c.Bool("no-cache") {
-			assessor = &core.CachedAssessor{Inner: assessor, Path: core.DefaultCachePath()}
+			if path := core.DefaultCachePath(); path != "" {
+				assessor = &core.CachedAssessor{Inner: assessor, Path: path}
+			} else {
+				log.Warn().Msg("no user cache directory - assessments are not cached")
+			}
 		}
 
 		opts.Assessor = assessor
@@ -419,6 +439,10 @@ func dependabotRemote(c *cli.Context) (core.Remote, error) {
 
 	if r, ok := core.ParseRemote(repo); ok {
 		return r, nil
+	}
+
+	if err := core.ValidRepoPath("github.com", repo); err != nil {
+		return core.Remote{}, fmt.Errorf("--repo %q is not a GitHub owner/name (letters, digits, '.', '_' and '-') or a git remote URL: %w", repo, err)
 	}
 
 	return core.Remote{Host: "github.com", Path: repo}, nil

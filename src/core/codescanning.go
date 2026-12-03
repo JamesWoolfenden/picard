@@ -55,8 +55,13 @@ func (a CodeScanningAlert) Severity() string {
 
 // ScorecardAlerts lists the open Scorecard "Vulnerabilities" code-scanning alerts.
 func (g *GitHub) ScorecardAlerts(repo string) ([]CodeScanningAlert, error) {
+	path, err := githubRepoPath(repo)
+	if err != nil {
+		return nil, err
+	}
+
 	all, err := getAll[CodeScanningAlert](g,
-		fmt.Sprintf("%s/repos/%s/code-scanning/alerts?state=open&tool_name=%s&per_page=100", g.BaseURL, repo, scorecardTool))
+		fmt.Sprintf("%s/repos/%s/code-scanning/alerts?state=open&tool_name=%s&per_page=100", g.BaseURL, path, scorecardTool))
 	if err != nil {
 		return nil, err
 	}
@@ -86,7 +91,12 @@ func (g *GitHub) DismissCodeScanning(repo string, number int, reason, comment st
 		return err
 	}
 
-	resp, err := g.do(http.MethodPatch, fmt.Sprintf("%s/repos/%s/code-scanning/alerts/%d", g.BaseURL, repo, number), body)
+	path, err := githubRepoPath(repo)
+	if err != nil {
+		return err
+	}
+
+	resp, err := g.do(http.MethodPatch, fmt.Sprintf("%s/repos/%s/code-scanning/alerts/%d", g.BaseURL, path, number), body)
 	if err != nil {
 		return err
 	}
@@ -196,7 +206,7 @@ func PlanScorecard(gh *GitHub, opts DependabotOptions) (*ScorecardPlan, error) {
 				scan.Directory = filepath.Dir(lock)
 			}
 
-			s.report, s.err = Scan(scan)
+			s.report, s.err = Scan(dropUnusableCoverage(scan))
 			scans[lock] = s
 		}
 

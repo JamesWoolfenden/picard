@@ -76,19 +76,44 @@ var nextLinkRe = regexp.MustCompile(`<([^>]+)>;\s*rel="next"`)
 // Alerts lists a repository's Dependabot alerts in the given state (open, fixed,
 // dismissed, auto_dismissed; "" for all), following pagination.
 func (g *GitHub) Alerts(repo, state string) ([]Alert, error) {
-	url := fmt.Sprintf("%s/repos/%s/dependabot/alerts?per_page=100", g.BaseURL, repo)
+	path, err := githubRepoPath(repo)
+	if err != nil {
+		return nil, err
+	}
+
+	url := fmt.Sprintf("%s/repos/%s/dependabot/alerts?per_page=100", g.BaseURL, path)
 	if state != "" {
-		url += "&state=" + state
+		url += "&state=" + neturl.QueryEscape(state)
 	}
 
 	return getAll[Alert](g, url)
 }
 
-// getAll GETs a list endpoint and follows its pagination.
+// maxListPages caps how many pages getAll follows. GitHub returns at most 100 items a page, so
+// 500 pages is 50,000 items: far more than a real repository's alerts or advisories, while a
+// server that never stops sending a next link is stopped. A variable so tests can lower it.
+var maxListPages = 500
+
+// getAll GETs a list endpoint and follows its pagination. It fails, returning no partial list,
+// if the server sends a next link it has sent before or more than maxListPages pages, so a
+// caller never acts on a silently truncated list.
 func getAll[T any](g *GitHub, url string) ([]T, error) {
 	var all []T
 
-	for url != "" {
+	start := url
+	seen := map[string]bool{}
+
+	for pages := 0; url != ""; pages++ {
+		if pages >= maxListPages {
+			return nil, fmt.Errorf("listing %s: still more pages after %d; refusing to follow further", start, maxListPages)
+		}
+
+		if seen[url] {
+			return nil, fmt.Errorf("listing %s: pagination loops back to %s", start, url)
+		}
+
+		seen[url] = true
+
 		resp, err := g.do(http.MethodGet, url, nil)
 		if err != nil {
 			return nil, err
@@ -151,7 +176,12 @@ func (g *GitHub) Dismiss(repo string, number int, reason, comment string) error 
 		return err
 	}
 
-	resp, err := g.do(http.MethodPatch, fmt.Sprintf("%s/repos/%s/dependabot/alerts/%d", g.BaseURL, repo, number), body)
+	path, err := githubRepoPath(repo)
+	if err != nil {
+		return err
+	}
+
+	resp, err := g.do(http.MethodPatch, fmt.Sprintf("%s/repos/%s/dependabot/alerts/%d", g.BaseURL, path, number), body)
 	if err != nil {
 		return err
 	}

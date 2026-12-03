@@ -65,8 +65,13 @@ type dependabotConfig struct {
 // security updates on (so real alerts get fix PRs) and version updates off (routine bumps
 // that fix nothing). Pinning is ghat's job, not checked here.
 func CheckDependabotSettings(gh *GitHub, repo, dir string) (*DependabotSettings, error) {
+	repoPath, err := githubRepoPath(repo)
+	if err != nil {
+		return nil, err
+	}
+
 	s := &DependabotSettings{}
-	api := fmt.Sprintf("%s/repos/%s", gh.BaseURL, repo)
+	api := fmt.Sprintf("%s/repos/%s", gh.BaseURL, repoPath)
 
 	// 204 when enabled, 404 when not; 403 when the token can't see settings at all.
 	code, err := gh.status(api + "/vulnerability-alerts")

@@ -11,6 +11,7 @@ import (
 	"path"
 	"strings"
 	"sync"
+	"time"
 
 	"golang.org/x/vuln/scan"
 )
@@ -84,7 +85,7 @@ var goVulnCheck = func(dir, goVersion string) (map[string]*GoReach, error) {
 			platform := p[0] + "/" + p[1]
 
 			r.reach, r.err = runGovulncheck(dir, goVersion, p[0], p[1], p[2], platform)
-			if r.err != nil && p[2] == "1" {
+			if r.err != nil && p[2] == "1" && !errors.Is(r.err, errGovulncheckTimeout) {
 				r.noCgo = true
 				r.reach, r.err = runGovulncheck(dir, goVersion, p[0], p[1], "0", platform)
 			}
@@ -136,23 +137,73 @@ var goVulnCheck = func(dir, goVersion string) (map[string]*GoReach, error) {
 	return combined, nil
 }
 
-// runGovulncheck is one govulncheck run, for one platform.
+// govulncheckTimeout bounds one govulncheck run (one platform, one cgo setting). A variable so
+// tests can shorten it.
+var govulncheckTimeout = 10 * time.Minute
+
+// errGovulncheckTimeout marks a run that hit govulncheckTimeout; the caller must not treat it
+// as a cgo problem and retry.
+var errGovulncheckTimeout = errors.New("govulncheck timed out")
+
+// govulncheckScan runs govulncheck in process and waits for it. A variable so tests can stand
+// in for it. scan.Cmd is not an exec.Cmd: it runs the scan on a goroutine and passes ctx down
+// to it, and nothing guarantees every stage (type-checking, call-graph building) polls ctx, so
+// Wait may return long after ctx ends.
+var govulncheckScan = func(ctx context.Context, env []string, dir string, out, stderr io.Writer) error {
+	cmd := scan.Command(ctx, "-json", "-C", dir, "./...")
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = strings.NewReader(""), out, stderr
+	cmd.Env = env
+
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+
+	return cmd.Wait()
+}
+
+// govulncheckEnv is the environment of one in-process govulncheck run on the untrusted
+// checkout. govulncheck hands Cmd.Env to packages.Load (x/vuln internal/scan/source.go), which
+// runs `go list` with it, so the same pins as the go list calls apply: GOWORK=off, and
+// -mod=readonly appended to any ambient GOFLAGS (the last -mod wins). The library has no
+// command-line way to pass build flags, so GOFLAGS is the only route for -mod.
+func govulncheckEnv(goVersion, goos, goarch, cgo string) []string {
+	env := pinnedGoEnv(goos, goarch, cgo)
+	env = append(env, "GOFLAGS="+strings.TrimSpace(os.Getenv("GOFLAGS")+" -mod=readonly"))
+
+	if goVersion != "" {
+		env = append(env, "GOVERSION=go"+goVersion)
+	}
+
+	return env
+}
+
+// runGovulncheck is one govulncheck run, for one platform, abandoned after govulncheckTimeout.
 func runGovulncheck(dir, goVersion, goos, goarch, cgo, platform string) (map[string]*GoReach, error) {
 	var out, stderr bytes.Buffer
 
-	cmd := scan.Command(context.Background(), "-json", "-C", dir, "./...")
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = strings.NewReader(""), &out, &stderr
-	cmd.Env = append(os.Environ(), "GOOS="+goos, "GOARCH="+goarch, "CGO_ENABLED="+cgo)
+	env := govulncheckEnv(goVersion, goos, goarch, cgo)
 
-	if goVersion != "" {
-		cmd.Env = append(cmd.Env, "GOVERSION=go"+goVersion)
+	ctx, cancel := context.WithTimeout(context.Background(), govulncheckTimeout)
+	defer cancel()
+
+	// Waited on from a goroutine so a run that ignores ctx can't hold the scan: on timeout it
+	// is left to finish on its own, and its buffers are not read again.
+	done := make(chan error, 1)
+
+	go func() { done <- govulncheckScan(ctx, env, dir, &out, &stderr) }()
+
+	var err error
+
+	select {
+	case err = <-done:
+		if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return nil, fmt.Errorf("%w after %s", errGovulncheckTimeout, govulncheckTimeout)
+		}
+	case <-ctx.Done():
+		return nil, fmt.Errorf("%w after %s", errGovulncheckTimeout, govulncheckTimeout)
 	}
 
-	if err := cmd.Start(); err != nil {
-		return nil, err
-	}
-
-	if err := cmd.Wait(); err != nil {
+	if err != nil {
 		return nil, fmt.Errorf("%w: %s", err, strings.TrimSpace(stderr.String()))
 	}
 
