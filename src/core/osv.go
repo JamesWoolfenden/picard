@@ -66,7 +66,8 @@ type osvQuery struct {
 		Name      string `json:"name"`
 		Ecosystem string `json:"ecosystem"`
 	} `json:"package"`
-	Version string `json:"version"`
+	Version   string `json:"version"`
+	PageToken string `json:"page_token,omitempty"`
 }
 
 type osvVuln struct {
@@ -138,15 +139,10 @@ func (o *OSV) Query(ecosystem string, packages []*Package) (map[string][]Advisor
 		}
 	}
 
-	var batch struct {
-		Results []struct {
-			Vulns []struct {
-				ID string `json:"id"`
-			} `json:"vulns"`
-		} `json:"results"`
-	}
-
-	if err := o.post("/v1/querybatch", map[string]any{"queries": queries}, &batch); err != nil {
+	pages, err := osvQueryAll(o, "querying OSV for "+ecosystem, queries,
+		func(q osvQuery, token string) osvQuery { q.PageToken = token; return q },
+		func(i int) string { return queries[i].Package.Name + "@" + queries[i].Version })
+	if err != nil {
 		return nil, err
 	}
 
@@ -154,29 +150,25 @@ func (o *OSV) Query(ecosystem string, packages []*Package) (map[string][]Advisor
 	seen := map[string]bool{} // "<package>@<version>/<advisory>": one alert per package version
 	fetched := map[string]*osvVuln{}
 
-	for i, r := range batch.Results {
-		if i >= len(queries) {
-			break
-		}
-
+	for i, ids := range pages {
 		name := owners[i].Name
 
-		for _, v := range r.Vulns {
-			key := name + "@" + asked[i] + "/" + v.ID
+		for _, id := range ids {
+			key := name + "@" + asked[i] + "/" + id
 			if seen[key] {
 				continue
 			}
 
 			seen[key] = true
 
-			vuln := fetched[v.ID]
+			vuln := fetched[id]
 			if vuln == nil {
 				var err error
-				if vuln, err = o.vuln(v.ID); err != nil {
+				if vuln, err = o.vuln(id); err != nil {
 					return nil, err
 				}
 
-				fetched[v.ID] = vuln
+				fetched[id] = vuln
 			}
 
 			adv := toAdvisory(vuln, ecosystem, name, asked[i])
@@ -401,27 +393,60 @@ func (o *OSV) historyIDs(ecosystem string, names []string) (map[string][]string,
 		PageToken string `json:"page_token,omitempty"`
 	}
 
-	ids := map[string][]string{}
-	pending := make([]pkgQuery, len(names))
-	owner := make([]string, len(names))
+	queries := make([]pkgQuery, len(names))
 
 	for i, n := range names {
-		pending[i].Package.Name = n
-		pending[i].Package.Ecosystem = ecosystem
-		owner[i] = n
+		queries[i].Package.Name = n
+		queries[i].Package.Ecosystem = ecosystem
 	}
 
-	// A package with a long history pages its results; keep asking for the next page, but
-	// fail (never return a partial history) if a package's token repeats or the pages run past
-	// maxOSVHistoryPages.
-	type seenToken struct{ pkg, token string }
+	pages, err := osvQueryAll(o, "listing OSV history for "+ecosystem, queries,
+		func(q pkgQuery, token string) pkgQuery { q.PageToken = token; return q },
+		func(i int) string { return names[i] })
+	if err != nil {
+		return nil, err
+	}
 
-	seen := map[seenToken]bool{}
+	ids := map[string][]string{}
+
+	for i, list := range pages {
+		if len(list) > 0 {
+			ids[names[i]] = append(ids[names[i]], list...)
+		}
+	}
+
+	return ids, nil
+}
+
+// osvQueryAll runs queries through querybatch and returns, per query (same order), every
+// vulnerability id OSV lists for it. OSV pages a result with its own next_page_token (over
+// 1,000 vulns for one query, or 3,000 across the batch); a follow-up batch holds only the
+// queries that returned a token, with page_token set, and its results come back in that
+// order, so each is mapped back to its original index. It fails the whole call, never
+// returning a partial result, if a response does not hold one result per query asked, a
+// query's token repeats, the rounds run past maxOSVHistoryPages, or a request fails.
+// name labels query i in errors.
+func osvQueryAll[Q any](o *OSV, what string, queries []Q, withToken func(Q, string) Q, name func(int) string) ([][]string, error) {
+	type seenToken struct {
+		idx   int
+		token string
+	}
+
+	var (
+		out     = make([][]string, len(queries))
+		pending = queries
+		index   = make([]int, len(queries)) // original index of each pending query
+		seen    = map[seenToken]bool{}
+	)
+
+	for i := range index {
+		index[i] = i
+	}
 
 	for round := 0; len(pending) > 0; round++ {
 		if round >= maxOSVHistoryPages {
-			return nil, fmt.Errorf("listing OSV history for %s: %s still has more pages after %d; refusing to follow further",
-				ecosystem, owner[0], maxOSVHistoryPages)
+			return nil, fmt.Errorf("%s: %s still has more pages after %d; refusing to follow further",
+				what, name(index[0]), maxOSVHistoryPages)
 		}
 
 		var batch struct {
@@ -437,38 +462,42 @@ func (o *OSV) historyIDs(ecosystem string, names []string) (map[string][]string,
 			return nil, err
 		}
 
-		var next []pkgQuery
-
-		var nextOwner []string
-
-		for i, r := range batch.Results {
-			if i >= len(pending) {
-				break
-			}
-
-			for _, v := range r.Vulns {
-				ids[owner[i]] = append(ids[owner[i]], v.ID)
-			}
-
-			if r.NextPageToken != "" {
-				key := seenToken{owner[i], r.NextPageToken}
-				if seen[key] {
-					return nil, fmt.Errorf("listing OSV history for %s: %s returned page token %q twice", ecosystem, owner[i], r.NextPageToken)
-				}
-
-				seen[key] = true
-
-				q := pending[i]
-				q.PageToken = r.NextPageToken
-				next = append(next, q)
-				nextOwner = append(nextOwner, owner[i])
-			}
+		if len(batch.Results) != len(pending) {
+			return nil, fmt.Errorf("%s: OSV returned %d results for %d queries (first asked: %s)",
+				what, len(batch.Results), len(pending), name(index[0]))
 		}
 
-		pending, owner = next, nextOwner
+		var (
+			next      []Q
+			nextIndex []int
+		)
+
+		for i, r := range batch.Results {
+			orig := index[i]
+
+			for _, v := range r.Vulns {
+				out[orig] = append(out[orig], v.ID)
+			}
+
+			if r.NextPageToken == "" {
+				continue
+			}
+
+			key := seenToken{orig, r.NextPageToken}
+			if seen[key] {
+				return nil, fmt.Errorf("%s: %s returned page token %q twice", what, name(orig), r.NextPageToken)
+			}
+
+			seen[key] = true
+
+			next = append(next, withToken(queries[orig], r.NextPageToken))
+			nextIndex = append(nextIndex, orig)
+		}
+
+		pending, index = next, nextIndex
 	}
 
-	return ids, nil
+	return out, nil
 }
 
 func (o *OSV) vuln(id string) (*osvVuln, error) {
