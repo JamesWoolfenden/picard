@@ -604,6 +604,15 @@ var githubFixRe = regexp.MustCompile(`^https://github\.com/[^/]+/[^/]+/(commit/[
 // "" if there isn't one or it can't be fetched - the assessment then works from the
 // advisory text alone.
 func FetchFixPatch(client *http.Client, refs []string) string {
+	patch, _ := fetchFixPatch(client, refs)
+
+	return patch
+}
+
+// fetchFixPatch is FetchFixPatch that also says whether the patch is missing because a
+// fetch failed: true only when there was a GitHub fix reference to try, none could be
+// fetched, and so the empty patch is not "the advisory has none".
+func fetchFixPatch(client *http.Client, refs []string) (patch string, failed bool) {
 	for _, ref := range refs {
 		ref = strings.TrimSuffix(ref, "/")
 		if !githubFixRe.MatchString(ref) {
@@ -612,6 +621,8 @@ func FetchFixPatch(client *http.Client, refs []string) string {
 
 		resp, err := client.Get(ref + ".patch")
 		if err != nil {
+			failed = true
+
 			continue
 		}
 
@@ -619,11 +630,13 @@ func FetchFixPatch(client *http.Client, refs []string) string {
 		resp.Body.Close()
 
 		if err == nil && resp.StatusCode == http.StatusOK {
-			return string(data)
+			return string(data), false
 		}
+
+		failed = true
 	}
 
-	return ""
+	return "", failed
 }
 
 func firstLine(s string) string {

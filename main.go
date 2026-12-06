@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/jameswoolfenden/picard/src/core"
@@ -119,6 +120,11 @@ func main() {
 				}, assessFlags...),
 				Action: func(c *cli.Context) error {
 					if err := core.CheckApplyState(c.String("state"), c.Bool("apply"), c.Bool("apply-judged")); err != nil {
+						return err
+					}
+
+					// Before any lookup or token use: --apply must not dismiss alerts and then fail on a typo.
+					if err := checkFormat(c.String("format"), "table", "json"); err != nil {
 						return err
 					}
 
@@ -448,6 +454,32 @@ func dependabotRemote(c *cli.Context) (core.Remote, error) {
 	return core.Remote{Host: "github.com", Path: repo}, nil
 }
 
+// checkFormat refuses a --format that is not one of the accepted values, with the wording
+// the per-command switches use. Commands that act before they print call it first.
+func checkFormat(format string, accepted ...string) error {
+	for _, a := range accepted {
+		if format == a {
+			return nil
+		}
+	}
+
+	return fmt.Errorf("unknown format %q (%s)", format, strings.Join(accepted, " or "))
+}
+
+// gitlabIgnoredFlags lists the dependabot flags the user set that gitlabSetup never reads:
+// it uses only --directory, --repo and --format, and refuses the alert flags.
+func gitlabIgnoredFlags(isSet func(string) bool) []string {
+	var ignored []string
+
+	for _, flag := range []string{"coverage", "assess", "deployment", "model", "no-exploit-intel", "no-cache"} {
+		if isSet(flag) {
+			ignored = append(ignored, "--"+flag)
+		}
+	}
+
+	return ignored
+}
+
 // gitlabSetup checks a GitLab project's dependency scanning setup. Reading and dismissing
 // alerts is GitHub-only for now, so the flags for that are refused rather than ignored.
 func gitlabSetup(c *cli.Context, remote core.Remote) error {
@@ -455,6 +487,15 @@ func gitlabSetup(c *cli.Context, remote core.Remote) error {
 		if c.IsSet(flag) {
 			return fmt.Errorf("--%s needs GitHub's Dependabot alerts; %s is a GitLab project", flag, remote.Host)
 		}
+	}
+
+	// --state selects Dependabot alerts, which GitLab has none of: refuse it before any token lookup.
+	if state := c.String("state"); state != "open" {
+		return fmt.Errorf("--state %s has no meaning on a GitLab project (%s): there are no Dependabot alerts to select", state, remote.Host)
+	}
+
+	if ignored := gitlabIgnoredFlags(c.IsSet); len(ignored) > 0 {
+		log.Warn().Msgf("%s ignored: a GitLab project only gets its dependency scanning setup checked", strings.Join(ignored, ", "))
 	}
 
 	gl, err := core.NewGitLab(remote.Host)

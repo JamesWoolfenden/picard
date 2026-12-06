@@ -12,7 +12,7 @@ inputs:
     required: false
     default: .
   fail-on:
-    description: "Verdicts that fail the run: reachable (the build calls vulnerable code), shipped (reachable, shipped or not-executed - anything in the production install), or never."
+    description: "Verdicts that fail the run: reachable, shipped (reachable, shipped or not-executed - anything in the production install), or never. Reachable means a production dependency imported by the project, not proof its vulnerable code runs; for Go, where govulncheck reports the advisory its call graph decides (a vulnerable function is called), otherwise the same imported rule."
     required: false
     default: reachable
   version:

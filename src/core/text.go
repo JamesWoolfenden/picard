@@ -25,7 +25,7 @@ func wrap(text, indent string, width int) string {
 		line = indent
 	)
 
-	for _, word := range strings.Fields(text) {
+	for _, word := range strings.Fields(scrub(text)) {
 		if line != indent && len(line)+1+len(word) > width {
 			b.WriteString(line + "\n")
 			line = indent

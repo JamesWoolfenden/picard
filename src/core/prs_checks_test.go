@@ -92,3 +92,64 @@ func TestChecksReadsEveryPageOfCheckRuns(t *testing.T) {
 		})
 	}
 }
+
+// conclusionServer serves one page of check runs whose conclusions are sent as given; a nil
+// conclusion is sent as JSON null, as GitHub does for a run that has not concluded.
+func conclusionServer(t *testing.T, runs []map[string]any) *GitHub {
+	t.Helper()
+
+	gh := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"total_count": len(runs), "check_runs": runs})
+	}))
+	t.Cleanup(gh.Close)
+
+	return &GitHub{BaseURL: gh.URL, Client: gh.Client()}
+}
+
+func run(status string, conclusion any) map[string]any {
+	return map[string]any{"status": status, "conclusion": conclusion}
+}
+
+func TestChecksTreatsEveryNonSuccessConclusionAsFailing(t *testing.T) {
+	cases := []struct {
+		name string
+		runs []map[string]any
+		want string
+	}{
+		{"success", []map[string]any{run("completed", "success")}, "passing"},
+		{"neutral", []map[string]any{run("completed", "neutral")}, "passing"},
+		{"skipped", []map[string]any{run("completed", "skipped")}, "passing"},
+		{"failure", []map[string]any{run("completed", "failure")}, "failing"},
+		{"timed_out", []map[string]any{run("completed", "timed_out")}, "failing"},
+		{"cancelled", []map[string]any{run("completed", "cancelled")}, "failing"},
+		{"action_required", []map[string]any{run("completed", "action_required")}, "failing"},
+		{"startup_failure", []map[string]any{run("completed", "startup_failure")}, "failing"},
+		{"stale", []map[string]any{run("completed", "stale")}, "failing"},
+		{"unknown future conclusion", []map[string]any{run("completed", "something_new")}, "failing"},
+		{"null conclusion on a completed run", []map[string]any{run("completed", nil)}, "failing"},
+		{"in_progress", []map[string]any{run("in_progress", nil)}, "pending"},
+		{"queued", []map[string]any{run("queued", nil)}, "pending"},
+		{"one action_required among successes", []map[string]any{
+			run("completed", "success"), run("completed", "action_required"), run("completed", "success"),
+		}, "failing"},
+		{"pending and action_required", []map[string]any{
+			run("in_progress", nil), run("completed", "action_required"),
+		}, "failing"},
+		{"action_required then pending", []map[string]any{
+			run("completed", "action_required"), run("queued", nil),
+		}, "failing"},
+		{"pending among successes", []map[string]any{
+			run("completed", "success"), run("queued", nil),
+		}, "pending"},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			g := conclusionServer(t, c.runs)
+
+			if got := g.checks(g.BaseURL+"/repos/o/r", "sha"); got != c.want {
+				t.Errorf("checks = %q, want %q", got, c.want)
+			}
+		})
+	}
+}

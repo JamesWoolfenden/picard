@@ -173,7 +173,13 @@ func PlanScorecard(gh *GitHub, opts DependabotOptions) (*ScorecardPlan, error) {
 	case errors.As(err, &httpErr) && httpErr.Status == http.StatusNotFound:
 		return plan, nil // code scanning isn't enabled
 	case errors.As(err, &httpErr) && httpErr.Status == http.StatusForbidden:
-		plan.Note = "couldn't read code-scanning alerts (the token needs the security_events scope): " + httpErr.Message
+		if _, limited := rateLimited(err); limited {
+			plan.Note = "couldn't read code-scanning alerts - GitHub's API rate limit was reached; wait for the limit to reset and run again: " + httpErr.Message
+
+			return plan, nil
+		}
+
+		plan.Note ="couldn't read code-scanning alerts (the token needs the security_events scope): " + httpErr.Message
 
 		return plan, nil
 	case err != nil:

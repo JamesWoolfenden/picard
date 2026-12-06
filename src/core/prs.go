@@ -99,11 +99,12 @@ func TriagePRs(gh *GitHub, repo, dir string, prs []PullRequest, scan Options) ([
 			}
 		}
 
-		var files []struct {
+		type prFile struct {
 			Filename string `json:"filename"`
 		}
 
-		if err := gh.getJSON(fmt.Sprintf("%s/pulls/%d/files?per_page=100", api, pr.Number), &files); err != nil {
+		files, err := getAll[prFile](gh, fmt.Sprintf("%s/pulls/%d/files?per_page=100", api, pr.Number))
+		if err != nil {
 			return nil, err
 		}
 
@@ -537,7 +538,9 @@ const maxCheckPages = 10
 // checks summarizes a commit's check runs: passing, failing, pending, none or unknown. It reads
 // every page up to total_count; a failing run on any page wins, and if fewer runs than total_count
 // could be read (an error, an empty page, or the page cap) and none failed, the answer is
-// "unknown" rather than a "passing" or "pending" that unread runs could contradict.
+// "unknown" rather than a "passing" or "pending" that unread runs could contradict. A completed
+// run counts as passing only for success, neutral or skipped; any other conclusion (action_required,
+// startup_failure, stale, a null or a value GitHub adds later) means the checks did not pass.
 func (g *GitHub) checks(api, sha string) string {
 	if sha == "" {
 		return "unknown"
@@ -566,7 +569,7 @@ func (g *GitHub) checks(api, sha string) string {
 			switch {
 			case r.Status != "completed":
 				result = "pending"
-			case r.Conclusion == "failure" || r.Conclusion == "timed_out" || r.Conclusion == "cancelled":
+			case r.Conclusion != "success" && r.Conclusion != "neutral" && r.Conclusion != "skipped":
 				return "failing"
 			}
 		}

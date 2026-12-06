@@ -160,7 +160,7 @@ Per advisory, first match wins:
 5. Assessed `code` with symbols, and coverage shows none of the package ran → `not-executed`.
 6. Assessed `code` with symbols, and function-level coverage → `reachable` if any affected
    symbol matched a called function, else `not-executed`.
-7. Otherwise the package-level verdict: `reachable` (functions called, or imported directly),
+7. Otherwise the package-level verdict: `reachable` (functions called, or imported directly by the project and in the production install),
    `import-only`, `not-executed`, or `shipped` when there's no coverage at all.
 
 A package's verdict is its most serious advisory's: `reachable` > `shipped` >

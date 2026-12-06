@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"runtime"
 	"slices"
 	"strings"
@@ -48,7 +49,7 @@ func TestGoListCmdIsHardened(t *testing.T) {
 			}
 
 			p := [3]string{"linux", "arm64", "0"}
-			cmd := goListCmd("/some/checkout", p)
+			cmd := goListCmd(context.Background(), "/some/checkout", p)
 
 			if got, _ := effectiveEnv(cmd.Env, "GOWORK"); got != "off" {
 				t.Errorf("GOWORK = %q, want off", got)

@@ -47,7 +47,7 @@ func ReadYarnLock(path, srcDir string) (*Lock, error) {
 		return nil, err
 	}
 
-	lock := &Lock{Ecosystem: EcosystemNPM, Packages: map[string]*Package{}, Nodes: map[string][]string{}, Project: manifest.Name}
+	lock := &Lock{Ecosystem: EcosystemNPM, Packages: map[string]*Package{}, Nodes: map[string][]string{}, Project: cleanName(manifest.Name)}
 	if lock.Project == "" {
 		lock.Project = projectName(path)
 	}

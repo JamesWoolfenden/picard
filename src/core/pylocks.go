@@ -155,7 +155,7 @@ func ReadRequirements(path string) (*Lock, error) {
 // projectName is the directory a lock file sits in.
 func projectName(path string) string {
 	if abs, err := filepath.Abs(path); err == nil {
-		return filepath.Base(filepath.Dir(abs))
+		return cleanName(filepath.Base(filepath.Dir(abs)))
 	}
 
 	return ""

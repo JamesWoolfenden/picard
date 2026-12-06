@@ -286,13 +286,16 @@ func assess(findings []Finding, assessor Assessor, deployment *Deployment, clien
 				sem <- struct{}{}
 				defer func() { <-sem }()
 
+				patch, patchFailed := fetchFixPatch(client, a.FixRefs)
+
 				result, err := assessor.Assess(context.Background(), AssessInput{
-					Package:    f.Package,
-					Version:    f.Version,
-					Advisory:   *a,
-					FixPatch:   FetchFixPatch(client, a.FixRefs),
-					Deployment: deployment,
-					Evidence:   evidence,
+					Package:          f.Package,
+					Version:          f.Version,
+					Advisory:         *a,
+					FixPatch:         patch,
+					PatchFetchFailed: patchFailed,
+					Deployment:       deployment,
+					Evidence:         evidence,
 				})
 				if err != nil {
 					log.Warn().Err(err).Str("package", f.Package).Msg("advisory left unassessed")

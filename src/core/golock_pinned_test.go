@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"slices"
@@ -14,7 +15,7 @@ func TestModuleEdgesCmdIsPinned(t *testing.T) {
 	t.Setenv("GOWORK", "/evil/go.work")
 	t.Setenv("GOFLAGS", "-mod=mod")
 
-	cmd := moduleEdgesCmd("/some/checkout", [3]string{"windows", "amd64", "1"})
+	cmd := moduleEdgesCmd(context.Background(), "/some/checkout", [3]string{"windows", "amd64", "1"})
 
 	if !slices.Contains(cmd.Args, "-mod=readonly") {
 		t.Errorf("args %v lack -mod=readonly", cmd.Args)

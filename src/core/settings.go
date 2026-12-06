@@ -76,7 +76,9 @@ func CheckDependabotSettings(gh *GitHub, repo, dir string) (*DependabotSettings,
 	// 204 when enabled, 404 when not; 403 when the token can't see settings at all.
 	code, err := gh.status(api + "/vulnerability-alerts")
 
-	switch {
+	switch he, limited := rateLimited(err); {
+	case limited:
+		s.add(rateLimitCheck("Dependabot alerts", he))
 	case code == http.StatusForbidden:
 		s.add(SettingCheck{
 			Unknown: true, Check: "Dependabot alerts",
@@ -100,7 +102,12 @@ func CheckDependabotSettings(gh *GitHub, repo, dir string) (*DependabotSettings,
 
 	var httpErr *HTTPError
 
-	switch err := gh.getJSON(api+"/automated-security-fixes", &fixes); {
+	err = gh.getJSON(api+"/automated-security-fixes", &fixes)
+	limit, limited := rateLimited(err)
+
+	switch {
+	case limited:
+		s.add(rateLimitCheck("Dependabot security updates", limit))
 	case errors.As(err, &httpErr) && httpErr.Status == http.StatusForbidden:
 		s.add(SettingCheck{
 			Unknown: true, Check: "Dependabot security updates",
@@ -397,13 +404,15 @@ func (s *DependabotSettings) add(c SettingCheck) {
 
 // loadPRs lists Dependabot's open PRs, marking those for a package with an open alert.
 func (s *DependabotSettings) loadPRs(gh *GitHub, api string) error {
-	var pulls []PullRequest
-	if err := gh.getJSON(api+"/pulls?state=open&per_page=100", &pulls); err != nil {
+	// getAll follows every page and fails the whole read if one page can't be had, so a
+	// repository with more than 100 PRs or alerts is neither truncated nor half-counted.
+	pulls, err := getAll[PullRequest](gh, api+"/pulls?state=open&per_page=100")
+	if err != nil {
 		return err
 	}
 
-	var alerts []Alert
-	if err := gh.getJSON(api+"/dependabot/alerts?state=open&per_page=100", &alerts); err != nil {
+	alerts, err := getAll[Alert](gh, api+"/dependabot/alerts?state=open&per_page=100")
+	if err != nil {
 		return err
 	}
 
@@ -454,8 +463,18 @@ func (s *DependabotSettings) checkVersionUpdates(dir string) {
 	}
 
 	if path != "" {
-		if data, err := os.ReadFile(path); err == nil {
-			_ = yaml.Unmarshal(data, &cfg)
+		data, err := os.ReadFile(path)
+		if err == nil {
+			err = yaml.Unmarshal(data, &cfg)
+		}
+
+		if err != nil {
+			s.add(SettingCheck{
+				Check: "Dependabot version updates", Unknown: true,
+				Problem: "couldn't read or parse " + filepath.ToSlash(filepath.Join(".github", filepath.Base(path))) + ": " + err.Error(),
+			})
+
+			return
 		}
 	}
 
@@ -576,11 +595,22 @@ func (g *GitHub) status(url string) (int, error) {
 		return 0, fmt.Errorf("GET %s: %w", url, err)
 	}
 
-	resp.Body.Close()
+	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusNotFound {
-		return resp.StatusCode, fmt.Errorf("GET %s: HTTP %d", url, resp.StatusCode)
+		return resp.StatusCode, newHTTPError(http.MethodGet, url, resp)
 	}
 
 	return resp.StatusCode, nil
+}
+
+// rateLimitCheck is the unknown result for a setting GitHub wouldn't answer because a rate
+// limit was reached: the token is fine, so the fix is to wait, not to change it.
+func rateLimitCheck(check string, he *HTTPError) SettingCheck {
+	problem := "couldn't be read - GitHub's API rate limit was reached"
+	if hint := he.resetHint(time.Now()); hint != "" {
+		problem += " (" + hint + ")"
+	}
+
+	return SettingCheck{Unknown: true, Check: check, Problem: problem, Fix: "wait for the limit to reset and run again"}
 }

@@ -60,11 +60,11 @@ func ReadNPMLock(path string) (*Lock, error) {
 			path, raw.LockfileVersion)
 	}
 
-	lock := &Lock{Ecosystem: EcosystemNPM, Packages: map[string]*Package{}, Project: raw.Name}
+	lock := &Lock{Ecosystem: EcosystemNPM, Packages: map[string]*Package{}, Project: cleanName(raw.Name)}
 
 	if lock.Project == "" {
 		if abs, err := filepath.Abs(path); err == nil {
-			lock.Project = filepath.Base(filepath.Dir(abs))
+			lock.Project = cleanName(filepath.Base(filepath.Dir(abs)))
 		}
 	}
 

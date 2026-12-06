@@ -2,6 +2,8 @@ package core
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -41,6 +43,10 @@ type AssessInput struct {
 	Deployment *Deployment
 	// Evidence summarizes what's already known about the package's use.
 	Evidence string
+	// PatchFetchFailed is set when the fix patch could not be fetched (as opposed to the
+	// advisory having none): FixPatch is then empty only because of the failure, so the
+	// assessment is made but never cached or served from the cache.
+	PatchFetchFailed bool
 }
 
 // Assessor reads advisories. The Claude implementation is in claude.go.
@@ -137,8 +143,19 @@ func (c *CachedAssessor) save() error {
 	return err
 }
 
+// key identifies an assessment by the advisory, package version, deployment and model, and
+// by a hash of every other input the prompt is built from (the advisory's aliases, summary
+// and details, the fix patch and the evidence), so a changed patch or coverage report is a
+// different entry. Keys from the old scheme (five parts) never match these (six parts), so
+// old cache entries are simply never used.
 func (c *CachedAssessor) key(in AssessInput) string {
-	return strings.Join([]string{in.Advisory.ID, in.Package, in.Version, in.Deployment.Hash(), c.Inner.ID()}, "|")
+	h := sha256.New()
+
+	for _, s := range append([]string{in.Advisory.Summary, in.Advisory.Details, in.FixPatch, in.Evidence}, in.Advisory.Aliases...) {
+		fmt.Fprintf(h, "%d:%s;", len(s), s)
+	}
+
+	return strings.Join([]string{in.Advisory.ID, in.Package, in.Version, in.Deployment.Hash(), c.Inner.ID(), hex.EncodeToString(h.Sum(nil))}, "|")
 }
 
 // ID is the inner assessor's.
@@ -146,6 +163,12 @@ func (c *CachedAssessor) ID() string { return c.Inner.ID() }
 
 // Assess returns the cached assessment, or asks the inner assessor and saves the answer.
 func (c *CachedAssessor) Assess(ctx context.Context, in AssessInput) (*Assessment, error) {
+	// A run whose patch fetch failed is assessed on weaker evidence than the key says, so it
+	// neither reads nor writes the cache.
+	if in.PatchFetchFailed {
+		return c.Inner.Assess(ctx, in)
+	}
+
 	c.mu.Lock()
 	if c.entries == nil {
 		c.load()

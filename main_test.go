@@ -144,6 +144,139 @@ func TestDependabotRefusesHostileRepoBeforeAnyRequest(t *testing.T) {
 	}
 }
 
+// checkFormat accepts only the listed values and keeps the per-command wording.
+func TestCheckFormat(t *testing.T) {
+	if err := checkFormat("json", "table", "json"); err != nil {
+		t.Errorf("json: %v", err)
+	}
+
+	err := checkFormat("yaml", "table", "json")
+	if err == nil || err.Error() != `unknown format "yaml" (table or json)` {
+		t.Errorf("yaml: err = %v, want the unknown-format error", err)
+	}
+}
+
+// A bad --format is refused before any request, so --apply never dismisses alerts and then
+// fails on the typo. The proxy points at a closed port: a request would surface as a network
+// error instead of the format error.
+func TestDependabotRejectsBadFormatBeforeAnyRequest(t *testing.T) {
+	bin := buildPicard(t)
+
+	for _, flags := range [][]string{{"--apply"}, {"--apply-judged"}, {}} {
+		t.Run(strings.Join(flags, "")+"dry", func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+
+			args := append([]string{"dependabot", "-d", t.TempDir(), "--repo", "owner/name", "--format", "bogus"}, flags...)
+			cmd := exec.Command(bin, args...)
+			cmd.Env = append(os.Environ(), "GITHUB_TOKEN=not-a-real-token",
+				"HTTPS_PROXY=http://127.0.0.1:1", "HTTP_PROXY=http://127.0.0.1:1", "ALL_PROXY=http://127.0.0.1:1")
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+
+			err := cmd.Run()
+
+			var exit *exec.ExitError
+			if !errors.As(err, &exit) || exit.ExitCode() == 0 {
+				t.Fatalf("exit = %v, want a non-zero exit status", err)
+			}
+
+			if stdout.Len() != 0 {
+				t.Errorf("stdout = %q, want empty", stdout.String())
+			}
+
+			// The logger escapes the quotes, so match the pieces.
+			if got := stderr.String(); !strings.Contains(got, "unknown format") || !strings.Contains(got, "bogus") || !strings.Contains(got, "(table or json)") {
+				t.Errorf("stderr = %q, want the unknown-format error naming bogus and table or json", stderr.String())
+			}
+
+			for _, bad := range []string{"127.0.0.1", "proxy", "dial", "connect"} {
+				if strings.Contains(stderr.String(), bad) {
+					t.Errorf("stderr = %q mentions %q: a request was attempted before the format was checked", stderr.String(), bad)
+				}
+			}
+		})
+	}
+}
+
+// runDependabot runs the real binary with a closed proxy and fake tokens, so anything that
+// reaches the network fails with proxy text instead of succeeding.
+func runDependabot(t *testing.T, bin string, args ...string) (string, int) {
+	t.Helper()
+
+	var stdout, stderr bytes.Buffer
+
+	cmd := exec.Command(bin, append([]string{"dependabot", "-d", t.TempDir()}, args...)...)
+	cmd.Env = append(os.Environ(), "GITLAB_TOKEN=not-a-real-token", "GITHUB_TOKEN=not-a-real-token",
+		"HTTPS_PROXY=http://127.0.0.1:1", "HTTP_PROXY=http://127.0.0.1:1", "ALL_PROXY=http://127.0.0.1:1")
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+
+	code := 0
+
+	if err := cmd.Run(); err != nil {
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) {
+			t.Fatalf("run: %v", err)
+		}
+
+		code = exit.ExitCode()
+	}
+
+	return stderr.String(), code
+}
+
+// On a GitLab project --state has no meaning: a non-open value is refused before any token
+// lookup or request, while the default or an explicit open is not.
+func TestDependabotGitLabRefusesState(t *testing.T) {
+	bin := buildPicard(t)
+
+	got, code := runDependabot(t, bin, "--repo", "https://gitlab.com/g/p", "--state", "fixed")
+	if code == 0 {
+		t.Fatalf("exit = 0, want a non-zero exit status")
+	}
+
+	if !strings.Contains(got, "--state fixed") || !strings.Contains(got, "GitLab") {
+		t.Errorf("stderr = %q, want an error naming --state and GitLab", got)
+	}
+
+	for _, bad := range []string{"127.0.0.1", "proxy", "dial", "connect"} {
+		if strings.Contains(got, bad) {
+			t.Errorf("stderr = %q mentions %q: a request was attempted before --state was checked", got, bad)
+		}
+	}
+
+	got, _ = runDependabot(t, bin, "--repo", "https://gitlab.com/g/p", "--state", "open")
+	if strings.Contains(got, "no meaning") {
+		t.Errorf("--state open was refused: %q", got)
+	}
+}
+
+// Flags that do nothing on GitLab are warned about, once, naming only those that were set.
+func TestDependabotGitLabWarnsIgnoredFlags(t *testing.T) {
+	bin := buildPicard(t)
+
+	got, _ := runDependabot(t, bin, "--repo", "https://gitlab.com/g/p", "--coverage", "x", "--assess")
+	if !strings.Contains(got, "--coverage") || !strings.Contains(got, "--assess") || !strings.Contains(got, "ignored") {
+		t.Errorf("stderr = %q, want a warning naming --coverage and --assess", got)
+	}
+
+	if strings.Contains(got, "--deployment") {
+		t.Errorf("stderr = %q names --deployment, which was not set", got)
+	}
+
+	if !strings.Contains(got, "127.0.0.1") && !strings.Contains(got, "proxy") {
+		t.Errorf("stderr = %q, want the run to carry on to the network", got)
+	}
+
+	got, _ = runDependabot(t, bin, "--repo", "https://gitlab.com/g/p")
+	if strings.Contains(got, "ignored") {
+		t.Errorf("default flags warned: %q", got)
+	}
+
+	got, _ = runDependabot(t, bin, "--repo", "owner/name", "--state", "fixed", "--coverage", "x", "--assess")
+	if strings.Contains(got, "ignored") || strings.Contains(got, "no meaning") {
+		t.Errorf("a GitHub repo got a GitLab message: %q", got)
+	}
+}
+
 // A directory with no lock file is an error, not a clean scan:the GitHub Action loops over
 // directories and a mistyped one must not pass the gate. Stdout stays empty for every
 // format, so nothing downstream reads "no findings" into it.

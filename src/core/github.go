@@ -3,12 +3,15 @@ package core
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	neturl "net/url"
 	"os"
 	"os/exec"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -196,10 +199,74 @@ type HTTPError struct {
 	Method, URL string
 	Status      int
 	Message     string
+	// Remaining, RetryAfter and Reset are the x-ratelimit-remaining, retry-after and
+	// x-ratelimit-reset (epoch seconds) response headers, empty when GitHub sent none.
+	Remaining, RetryAfter, Reset string
 }
 
 func (e *HTTPError) Error() string {
 	return fmt.Sprintf("%s %s: HTTP %d: %s", e.Method, e.URL, e.Status, e.Message)
+}
+
+// newHTTPError builds the error for an error response, reading its JSON {"message": ...}
+// (scrubbed and cut short, since GitHub's text reaches the terminal) and its rate-limit
+// headers. The caller closes the body.
+func newHTTPError(method, url string, resp *http.Response) *HTTPError {
+	var msg struct {
+		Message string `json:"message"`
+	}
+
+	_ = json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&msg)
+
+	text := scrub(msg.Message)
+	if r := []rune(text); len(r) > 300 {
+		text = string(r[:300]) + "…"
+	}
+
+	return &HTTPError{
+		Method: method, URL: url, Status: resp.StatusCode, Message: text,
+		Remaining:  strings.TrimSpace(resp.Header.Get("X-RateLimit-Remaining")),
+		RetryAfter: strings.TrimSpace(resp.Header.Get("Retry-After")),
+		Reset:      strings.TrimSpace(resp.Header.Get("X-RateLimit-Reset")),
+	}
+}
+
+// rateLimited reports whether err is GitHub refusing a request because of a rate limit
+// rather than a permission: a 403 or 429 with no requests remaining, a retry-after header
+// (secondary limits) or a message that says so. GitHub answers 403 for both causes.
+func rateLimited(err error) (*HTTPError, bool) {
+	var he *HTTPError
+	if !errors.As(err, &he) {
+		return nil, false
+	}
+
+	if he.Status != http.StatusForbidden && he.Status != http.StatusTooManyRequests {
+		return nil, false
+	}
+
+	limited := he.Remaining == "0" || he.RetryAfter != "" ||
+		strings.Contains(strings.ToLower(he.Message), "rate limit")
+
+	return he, limited
+}
+
+// resetHint says when the limit lifts, from retry-after or x-ratelimit-reset, or "" when
+// GitHub didn't say.
+func (e *HTTPError) resetHint(now time.Time) string {
+	if n, err := strconv.Atoi(e.RetryAfter); err == nil && n >= 0 {
+		return fmt.Sprintf("resets in %d seconds", n)
+	}
+
+	if n, err := strconv.ParseInt(e.Reset, 10, 64); err == nil && n > 0 {
+		t := time.Unix(n, 0).UTC()
+		if d := t.Sub(now); d > 0 {
+			return fmt.Sprintf("resets at %s, in %d seconds", t.Format("15:04:05 MST"), int(d.Seconds()))
+		}
+
+		return "resets at " + t.Format("15:04:05 MST")
+	}
+
+	return ""
 }
 
 func (g *GitHub) do(method, url string, body []byte) (*http.Response, error) {
@@ -222,14 +289,10 @@ func (g *GitHub) do(method, url string, body []byte) (*http.Response, error) {
 	}
 
 	if resp.StatusCode >= 300 {
-		var msg struct {
-			Message string `json:"message"`
-		}
-
-		_ = json.NewDecoder(resp.Body).Decode(&msg)
+		he := newHTTPError(method, url, resp)
 		resp.Body.Close()
 
-		return nil, &HTTPError{Method: method, URL: url, Status: resp.StatusCode, Message: msg.Message}
+		return nil, he
 	}
 
 	return resp, nil

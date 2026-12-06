@@ -2,11 +2,16 @@ package core
 
 import (
 	"bufio"
+	"errors"
+	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"github.com/rs/zerolog/log"
 )
 
 // Directories never treated as the project's own source.
@@ -91,8 +96,7 @@ func scanFile(path string, into, names map[string]bool) error {
 	}
 	defer f.Close()
 
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	scanner := &lineScanner{r: bufio.NewReaderSize(f, 64*1024)}
 
 	var (
 		code     []string              // the lines that aren't imports
@@ -148,7 +152,84 @@ func scanFile(path string, into, names map[string]bool) error {
 		}
 	}
 
-	return scanner.Err()
+	if scanner.skipped > 0 {
+		log.Warn().Str("path", path).Int("lines", scanner.skipped).
+			Msg("skipped Python source lines over 1 MiB (generated or minified data) - the rest of the file is still scanned for imports")
+	}
+
+	if err := scanner.Err(); err != nil {
+		return fmt.Errorf("reading %s: %w", path, err)
+	}
+
+	return nil
+}
+
+// maxPythonLine is the longest source line scanFile will hold; a longer one is skipped.
+const maxPythonLine = 1024 * 1024
+
+// lineScanner reads lines like bufio.Scanner but drops a line longer than maxPythonLine
+// instead of failing, so the lines around it are still read.
+type lineScanner struct {
+	r       *bufio.Reader
+	text    string
+	err     error
+	skipped int
+}
+
+func (s *lineScanner) Text() string { return s.text }
+
+func (s *lineScanner) Err() error { return s.err }
+
+func (s *lineScanner) Scan() bool {
+	for {
+		var (
+			line    []byte
+			tooLong bool
+			read    bool
+		)
+
+		for {
+			part, isPrefix, err := s.r.ReadLine()
+			if err != nil {
+				if !errors.Is(err, io.EOF) {
+					s.err = err
+				}
+
+				if !read {
+					return false
+				}
+
+				break
+			}
+
+			read = true
+
+			if !tooLong {
+				line = append(line, part...)
+				if len(line) > maxPythonLine {
+					tooLong, line = true, nil
+				}
+			}
+
+			if !isPrefix {
+				break
+			}
+		}
+
+		if tooLong {
+			s.skipped++
+
+			if s.err != nil {
+				return false
+			}
+
+			continue
+		}
+
+		s.text = string(line)
+
+		return true
+	}
 }
 
 // addAttributeNames records what a bare `import x` actually uses: each `x.name` in the

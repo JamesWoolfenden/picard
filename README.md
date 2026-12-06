@@ -66,7 +66,16 @@ on stderr, writes nothing to stdout in any `--format`, and exits non-zero, so a 
 each of its `directories`, even with `fail-on: never` (that only excludes findings); it
 annotates the directory, scans the rest and fails at the end.
 
-Describe the deployment in `picard.yaml` next to the lock file (or pass `--deployment`).
+The Action's `fail-on` input (default `reachable`) picks which verdicts fail the run. The
+Action passes neither `--coverage` nor `--assess`, so `reachable` means different things per
+ecosystem. For Go it means govulncheck's call graph reaches a vulnerable function, but where govulncheck cannot run, or does not report the advisory (not in the Go vulnerability database for that version), it falls back to the imported rule below. For Python
+and npm it means the vulnerable package is imported by the project's own code, which is not proof the vulnerable code runs, so it can fail a build for a package that is merely used.
+Only a production dependency counts: a dev-only package is `not-shipped` even when imported, and a package only
+pulled in transitively is `shipped`, not `reachable`.
+`shipped` adds everything else in the production install (`shipped` and `not-executed`).
+`never` fails on no verdict.
+
+Describe the deployment in `picard.yaml` next to the lock file (or pass `--deployment`). A key picard does not know (a typo such as `shared-host`) is warned about on stderr and ignored, so that fact stays unknown.
 State only what you're sure of - anything left out is treated as unknown, never as safe:
 
 ```yaml
@@ -80,6 +89,56 @@ untrusted_input:
   - media files and their tags on a read-only share
 notes: >
   Packages are installed at image build time on Linux CI, never at runtime.
+```
+
+### The `decisions` block
+
+`picard.yaml` can also record decisions about dependencies `picard surface` flagged, so they
+are versioned with the code. `surface` reads them to show a decision next to the flag it
+settles. `decisions` is not a deployment fact, so assessments never see it. Every entry is
+validated whenever picard reads `picard.yaml`, so one bad entry fails `scan`, `dependabot`
+and `surface` alike, not just surface: the run stops with an error such as
+`picard.yaml: decision for requests: "maybe" is not keep, defer, replace or remove`
+(the other messages are `decision entry has no dependency` and
+`decision for <dependency>: a decision needs a date and a reason`).
+
+Fields of each entry, spelt as in the yaml:
+
+- `dependency` (required): the direct dependency the decision is about.
+- `decision` (required): one of `keep`, `defer`, `replace` or `remove`.
+- `date` (required): when it was decided. Free text; picard does not parse it.
+- `reason` (required): why.
+- `evidence` (optional): where the facts came from, such as a command, PR or issue.
+- `revisit` (optional): in words, what would reopen the decision. The surface report prints it.
+- `baseline` (optional): the facts the decision was made against, with `packages` (how many
+  packages the dependency brings in) and `recent_severe` (its high or critical advisories
+  in the last 3 years).
+
+A decision applies to the surface entry with the same `dependency`, or to a dependency
+grouped under it (one only another dependency needs is costed with it). Only `keep` and
+`defer` settle the flag: while current, the dependency is listed under "Flagged, and
+decided (picard.yaml) - the facts are unchanged:". `replace` and `remove` record a decision
+to act, so the dependency stays under its own flag, with the decision printed beneath it.
+
+A decision is stale when it has a `baseline` and the facts have grown past it: the
+dependency now brings in more packages than `baseline.packages`, or has more recent high
+or critical advisories than `baseline.recent_severe`. A stale decision no longer settles the
+flag; the report prints "decision no longer matches the facts" with what changed and the
+original decision. A decision with no `baseline` is never stale. With `--no-history`
+the advisory count is not looked up, so only the package count can make a decision stale.
+`--format json` carries the decision as `decided` and the reason as `decided_stale`.
+
+```yaml
+decisions:
+  - dependency: requests
+    decision: keep
+    date: "2026-11-02"
+    reason: Used for every outbound call; replacing it would mean rewriting our own HTTP client.
+    evidence: picard surface -d . --detail
+    revisit: it grows past 10 packages or gains a high advisory
+    baseline:
+      packages: 5
+      recent_severe: 0
 ```
 
 ## Example
@@ -140,7 +199,7 @@ Each dismissal carries picard's reason as its comment (Dependabot allows 280 cha
 so whoever reads the alert later sees why. Alerts on manifests picard can't read yet, or
 whose advisory picard doesn't find at the locked version, are skipped, not dismissed.
 
-`--apply` and `--apply-judged` are refused unless `--state` is `open` (the default), so a replay with `--state fixed` or `--state dismissed` stays a dry run and can never overwrite a person's dismissal.
+`--apply` and `--apply-judged` are refused unless `--state` is `open` (the default), so a replay with `--state fixed` or `--state dismissed` stays a dry run and can never overwrite a person's dismissal. An unknown `--format` is refused the same way, before any request, so a typo never leaves some alerts dismissed.
 
 ### Scorecard code-scanning alerts
 
@@ -200,11 +259,13 @@ default branch's latest pipeline, with the `.gitlab-ci.yml` include that turns i
 count of open findings by severity. It authenticates with `GITLAB_TOKEN` (sent only to gitlab.com, or to the
 self-managed host named in `GITLAB_HOST`, never to a host merely read from the origin remote) or
 the token `glab auth login --hostname <host>` stored. Reading and dismissing GitLab's findings isn't
-supported yet, so `--apply`, `--prs` and `--lock` are refused there; `picard scan` gives the
-verdicts.
+supported yet, so `--apply`, `--apply-judged`, `--prs` and `--lock` are refused there, and so is a `--state`
+other than `open`; `picard scan` gives the verdicts. Only `--directory`, `--repo` and `--format` do anything on
+a GitLab project: `--coverage`, `--assess`, `--deployment`, `--model`, `--no-exploit-intel` and `--no-cache`
+are ignored, with a warning on stderr naming the ones you set.
 
 `--prs` reads Dependabot's open pull requests too. For each one, picard scans every lock it
-changes at the PR's base and head commits and compares the advisories, and reports CI and
+changes at the PR's base and head commits and compares the advisories, and reports CI (`passing`, `failing`, `pending`, `none` or `unknown`; a completed check run that is not success, neutral or skipped, such as `action_required` or `startup_failure`, makes it `failing`) and
 whether it's a major version bump - from the title's versions, or for a grouped PR (whose
 title names none) from the lock diff, listing each package that moved major in
 `major_changes`. `major` is left out of the JSON when neither could be read, so an unchecked
@@ -345,6 +406,23 @@ the aliases `win`, `win32`, `darwin`, `mac`, `macosx` and `osx`; accepted archit
 `surface` reads `platform` as a wheel target: `scan` and `assess` pass the deployment on as
 free text, so they do not validate it.
 
+All the `surface` flags (the command also has the alias `picard f`):
+
+| Flag | Alias | Default | What it does |
+| --- | --- | --- | --- |
+| `--directory` | `-d` | `.` | Project directory. |
+| `--lock` | | first of `uv.lock`, `package-lock.json`, `go.mod` in the directory | Lock file to read. `Pipfile.lock`, `yarn.lock` and `requirements.txt` are not supported. |
+| `--coverage` | `-c` | none | coverage.py JSON report, for functions actually called. |
+| `--platform` | | `platform:` in `picard.yaml`, else `linux` | Target OS. |
+| `--arch` | | `x86_64` | Target architecture. |
+| `--python` | | the lock's `requires-python` minimum | Target Python version, such as `3.12`, used to pick wheels. Only a `uv.lock` has one; with no `requires-python` in it and no `--python`, surface fails and asks for the flag. |
+| `--no-history` | | off | Skips the lookup of each package's past advisories (the OSV query, which needs the network). The advisory counts and the advisory-based reasons for flagging are then left out of the report. Nothing else changes. |
+| `--detail` | | off | List the packages of every dependency, not just the bigger ones. |
+| `--format` | `-f` | `table` | `table` or `json`. |
+
+`-f` is the alias of `--format` on `scan`, `surface`, `dependabot` and `reports`; on
+`picard surface` the command alias `f` is separate from it.
+
 Then, per dependency, what it brings in (`cryptography*(42)`: native code, 42 past
 advisories; `pywin32?`: no wheel for the target platform, so probably not installed there)
 and the names the code uses from it.
@@ -380,7 +458,7 @@ Each advisory gets its own verdict; a package shows its most serious one.
 
 | Verdict | Meaning | OpenVEX status |
 |---|---|---|
-| `reachable` | the vulnerable code ran, its data is in use, or (unassessed) the package is used | `affected` |
+| `reachable` | the vulnerable code ran, its data is in use, or (unassessed) a production dependency is imported by the project's own code | `affected` |
 | `shipped` | in the production install, no evidence about use; or install-time only | `under_investigation` |
 | `import-only` | imported in the coverage run, but none of its functions called | `not_affected` / `vulnerable_code_not_in_execute_path` |
 | `not-executed` | shipped, but none of the affected code ran in the coverage run | `not_affected` / `vulnerable_code_not_in_execute_path` |

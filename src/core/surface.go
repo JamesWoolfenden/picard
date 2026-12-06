@@ -490,13 +490,13 @@ func (r SurfaceReport) WriteTable(w io.Writer, detail bool) error {
 	switch {
 	case isGo:
 		fmt.Fprintf(w, "%s ships %s. What each directly imported module alone brings in:\n\n",
-			r.Project, plural(r.Total, "module"))
+			cell(r.Project), plural(r.Total, "module"))
 	case !isPython:
 		fmt.Fprintf(w, "%s ships %s. What each direct dependency alone brings in:\n\n",
-			r.Project, plural(r.Total, "package"))
+			cell(r.Project), plural(r.Total, "package"))
 	default:
 		fmt.Fprintf(w, "%s ships %s (%s %s, Python %s). What each direct dependency alone brings in:\n\n",
-			r.Project, plural(r.Total, "package"), r.Target.OS, r.Target.Arch, r.Target.Python)
+			cell(r.Project), plural(r.Total, "package"), r.Target.OS, r.Target.Arch, r.Target.Python)
 	}
 
 	coverage := false
@@ -524,7 +524,7 @@ func (r SurfaceReport) WriteTable(w io.Writer, detail bool) error {
 	fmt.Fprintln(tw, header)
 
 	for _, s := range r.Entries {
-		name := s.Dependency
+		name := cell(s.Dependency)
 		if len(s.Also) > 0 {
 			name += " (+" + strings.Join(s.Also, ", +") + ")"
 		}
@@ -558,7 +558,7 @@ func (r SurfaceReport) WriteTable(w io.Writer, detail bool) error {
 	for _, s := range r.Entries {
 		if len(s.Packages) == 0 {
 			if len(s.SharedWith) > 0 {
-				fmt.Fprintf(w, "\n%s\n", s.Dependency)
+				fmt.Fprintf(w, "\n%s\n", cell(s.Dependency))
 				fmt.Fprint(w, wrap("removing it alone removes nothing - "+strings.Join(s.SharedWith, ", ")+
 					" also need it", "  ", width))
 			}
@@ -572,7 +572,7 @@ func (r SurfaceReport) WriteTable(w io.Writer, detail bool) error {
 
 		listed = true
 
-		fmt.Fprintf(w, "\n%s\n", s.Dependency)
+		fmt.Fprintf(w, "\n%s\n", cell(s.Dependency))
 		fmt.Fprint(w, wrap("brings in: "+packageList(s.Packages), "  ", width))
 
 		if len(s.UsedNames) > 0 {

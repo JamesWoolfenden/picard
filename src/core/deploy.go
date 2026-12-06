@@ -5,7 +5,10 @@ import (
 	"encoding/hex"
 	"fmt"
 	"os"
+	"reflect"
+	"strings"
 
+	"github.com/rs/zerolog/log"
 	"gopkg.in/yaml.v3"
 )
 
@@ -51,7 +54,155 @@ func ReadDeployment(path string) (*Deployment, error) {
 		}
 	}
 
+	warnUnknownKeys(path, data)
+
 	return &d, nil
+}
+
+const (
+	maxUnknownKeysLogged = 10
+	maxKeyRunes          = 60
+)
+
+// warnUnknownKeys logs one warning per file naming every key the Deployment format does
+// not know. A misspelt fact ("shared-host") is ignored and so treated as unknown, which a
+// user who believes they stated it would never notice; the file still decodes leniently so
+// existing files with extra keys keep working.
+func warnUnknownKeys(path string, data []byte) {
+	var root yaml.Node
+	if yaml.Unmarshal(data, &root) != nil || len(root.Content) == 0 {
+		return
+	}
+
+	var unknown []string
+
+	collectUnknownKeys(root.Content[0], reflect.TypeOf(Deployment{}), "", &unknown)
+
+	if len(unknown) == 0 {
+		return
+	}
+
+	known := yamlKeys(reflect.TypeOf(Deployment{}))
+	parts := make([]string, 0, maxUnknownKeysLogged+1)
+
+	for i, k := range unknown {
+		if i == maxUnknownKeysLogged {
+			parts = append(parts, fmt.Sprintf("and %d more", len(unknown)-maxUnknownKeysLogged))
+
+			break
+		}
+
+		parts = append(parts, describeUnknownKey(k, known))
+	}
+
+	log.Warn().Msgf("%s: unknown key(s) %s - ignored, so that fact is treated as unknown",
+		cleanName(path), strings.Join(parts, "; "))
+}
+
+// describeUnknownKey quotes a key (scrubbed and capped) with a did-you-mean when a known
+// top-level key is close.
+func describeUnknownKey(k string, known []string) string {
+	out := fmt.Sprintf("%q", capKey(k))
+
+	if strings.Contains(k, ".") {
+		return out // nested: the top-level keys are no guide
+	}
+
+	norm := strings.ReplaceAll(strings.ToLower(k), "-", "_")
+
+	for _, cand := range known {
+		if norm == cand || editDistance(norm, cand) <= 2 {
+			return out + fmt.Sprintf(" (did you mean %q?)", cand)
+		}
+	}
+
+	return out
+}
+
+func capKey(k string) string {
+	k = scrub(k)
+	if r := []rune(k); len(r) > maxKeyRunes {
+		k = string(r[:maxKeyRunes]) + "…"
+	}
+
+	return k
+}
+
+// yamlKeys lists the yaml key names of a struct type.
+func yamlKeys(t reflect.Type) []string {
+	var keys []string
+
+	for i := 0; i < t.NumField(); i++ {
+		if name := strings.Split(t.Field(i).Tag.Get("yaml"), ",")[0]; name != "" && name != "-" {
+			keys = append(keys, name)
+		}
+	}
+
+	return keys
+}
+
+// collectUnknownKeys walks a yaml node alongside the Go type it decodes into, adding the
+// path of every mapping key the type has no field for.
+func collectUnknownKeys(n *yaml.Node, t reflect.Type, prefix string, out *[]string) {
+	for t.Kind() == reflect.Ptr {
+		t = t.Elem()
+	}
+
+	switch {
+	case t.Kind() == reflect.Slice && n.Kind == yaml.SequenceNode:
+		for _, c := range n.Content {
+			collectUnknownKeys(c, t.Elem(), prefix, out)
+		}
+	case t.Kind() == reflect.Struct && n.Kind == yaml.MappingNode:
+		fields := map[string]reflect.Type{}
+
+		for i := 0; i < t.NumField(); i++ {
+			if name := strings.Split(t.Field(i).Tag.Get("yaml"), ",")[0]; name != "" && name != "-" {
+				fields[name] = t.Field(i).Type
+			}
+		}
+
+		for i := 0; i+1 < len(n.Content); i += 2 {
+			key := n.Content[i].Value
+
+			ft, ok := fields[key]
+			if !ok {
+				*out = append(*out, prefix+key)
+
+				continue
+			}
+
+			collectUnknownKeys(n.Content[i+1], ft, prefix+key+".", out)
+		}
+	}
+}
+
+// editDistance is the Levenshtein distance between two short strings.
+func editDistance(a, b string) int {
+	ra, rb := []rune(a), []rune(b)
+	prev := make([]int, len(rb)+1)
+
+	for j := range prev {
+		prev[j] = j
+	}
+
+	for i := 1; i <= len(ra); i++ {
+		cur := make([]int, len(rb)+1)
+		cur[0] = i
+
+		for j := 1; j <= len(rb); j++ {
+			cost := 1
+			if ra[i-1] == rb[j-1] {
+				cost = 0
+			}
+
+			cur[j] = min(prev[j]+1, cur[j-1]+1, prev[j-1]+cost)
+		}
+
+		prev = cur
+	}
+
+	return prev[len(rb)]
 }
 
 // Describe renders the deployment for an assessment prompt.

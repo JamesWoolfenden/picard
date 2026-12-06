@@ -2,6 +2,8 @@ package core
 
 import (
 	"bufio"
+	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -12,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/rs/zerolog/log"
 )
@@ -38,18 +41,77 @@ var goPlatforms = [][3]string{
 // goListCmd is `go list -deps` for one platform, run in the scanned directory. That
 // directory is untrusted, so the command is pinned: -mod=readonly on the command line beats
 // any GOFLAGS, and later env entries beat the ambient ones.
-func goListCmd(dir string, p [3]string) *exec.Cmd {
-	return pinnedGoList(dir, p, "{{.ImportPath}} {{with .Module}}{{.Path}}{{end}}")
+func goListCmd(ctx context.Context, dir string, p [3]string) *exec.Cmd {
+	return pinnedGoList(ctx, dir, p, "{{.ImportPath}} {{with .Module}}{{.Path}}{{end}}")
 }
+
+var (
+	// goCommand is the go binary; a variable so tests can substitute a stub.
+	goCommand = "go"
+
+	// goListTimeout bounds one platform's go list. Five minutes: a cold run on a large module
+	// graph may legitimately download modules and a newer toolchain, which takes a minute or
+	// two on a slow runner, but a run past this is a hung network or a pathological module and
+	// must not stall the scan (and the CI job) for ever. Tests lower it.
+	goListTimeout = 5 * time.Minute
+
+	// goListWaitDelay is how long Output waits for the output pipes to close after the process
+	// is killed. Killing go leaves its children (a toolchain download, git) alive on some
+	// platforms and they hold the pipes open, so without this Output would block past the
+	// deadline until they exit.
+	goListWaitDelay = 5 * time.Second
+)
+
+// maxGoStderr caps how much of go's stderr is added to an error.
+const maxGoStderr = 400
 
 // pinnedGoList is the one place a `go list -deps` of the untrusted checkout is built, for
 // every caller, so the pins cannot drift apart: goListCmd and goModuleEdges both use it.
-func pinnedGoList(dir string, p [3]string, format string) *exec.Cmd {
-	cmd := exec.Command("go", "list", "-mod=readonly", "-deps", "-f", format, "./...")
+func pinnedGoList(ctx context.Context, dir string, p [3]string, format string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, goCommand, "list", "-mod=readonly", "-deps", "-f", format, "./...")
 	cmd.Dir = dir
 	cmd.Env = pinnedGoEnv(p[0], p[1], p[2])
+	cmd.WaitDelay = goListWaitDelay
 
 	return cmd
+}
+
+// runGoList runs one platform's go list under goListTimeout and returns its stdout. A failure
+// is an error naming the platform and, when go printed one, why: stderr is scrubbed (it can
+// echo text from the checkout) and capped. A timeout says so, so it is never mistaken for an
+// empty answer.
+func runGoList(build func(context.Context, string, [3]string) *exec.Cmd, dir string, p [3]string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), goListTimeout)
+	defer cancel()
+
+	out, err := build(ctx, dir, p).Output()
+	if err == nil {
+		return out, nil
+	}
+
+	if ctx.Err() != nil {
+		return nil, fmt.Errorf("go list -deps (%s/%s) timed out after %s", p[0], p[1], goListTimeout)
+	}
+
+	var exit *exec.ExitError
+	if errors.As(err, &exit) {
+		if msg := goStderr(exit.Stderr); msg != "" {
+			return nil, fmt.Errorf("go list -deps (%s/%s): %w: %s", p[0], p[1], err, msg)
+		}
+	}
+
+	return nil, fmt.Errorf("go list -deps (%s/%s): %w", p[0], p[1], err)
+}
+
+// goStderr is go's stderr made safe for a log line: control characters scrubbed, trimmed, cut.
+func goStderr(b []byte) string {
+	s := strings.TrimSpace(scrub(string(b)))
+
+	if len(s) > maxGoStderr {
+		s = strings.ToValidUTF8(s[:maxGoStderr], "") + "…"
+	}
+
+	return s
 }
 
 // pinnedGoEnv is the environment for any go tooling run on the untrusted checkout, for one
@@ -82,16 +144,16 @@ var goListDeps = func(dir string) (modules, packages []string, err error) {
 		go func() {
 			defer wg.Done()
 
-			out, err := goListCmd(dir, p).Output()
+			out, err := runGoList(goListCmd, dir, p)
 			results[i] = result{out, err}
 		}()
 	}
 
 	wg.Wait()
 
-	for i, r := range results {
+	for _, r := range results {
 		if r.err != nil {
-			return nil, nil, fmt.Errorf("go list -deps (%s/%s): %w", goPlatforms[i][0], goPlatforms[i][1], r.err)
+			return nil, nil, r.err
 		}
 
 		for _, line := range strings.Split(string(r.out), "\n") {
@@ -167,7 +229,7 @@ func ReadGoMod(path, srcDir string) (*Lock, error) {
 
 		switch directive {
 		case "module":
-			lock.Project = strings.Trim(strings.TrimSpace(rest), `"`)
+			lock.Project = cleanName(strings.Trim(strings.TrimSpace(rest), `"`))
 		case "go":
 			if m := goDirectiveRe.FindStringSubmatch("go " + rest); m != nil {
 				goVer = m[1]
@@ -207,7 +269,7 @@ func ReadGoMod(path, srcDir string) (*Lock, error) {
 	applyReplaces(lock, replaced)
 
 	if lock.Project == "" {
-		lock.Project = filepath.Base(srcDir)
+		lock.Project = cleanName(filepath.Base(srcDir))
 	}
 
 	// The go line is the minimum the module needs; the toolchain line, when present, what
@@ -380,8 +442,8 @@ func ScanGoImportPaths(root string, lock *Lock) (map[string][]string, error) {
 }
 
 // moduleEdgesCmd is the pinned `go list -deps` goModuleEdges runs for one platform.
-func moduleEdgesCmd(dir string, p [3]string) *exec.Cmd {
-	return pinnedGoList(dir, p, `{{.ImportPath}}|{{with .Module}}{{.Path}}{{end}}|{{join .Imports " "}}`)
+func moduleEdgesCmd(ctx context.Context, dir string, p [3]string) *exec.Cmd {
+	return pinnedGoList(ctx, dir, p, `{{.ImportPath}}|{{with .Module}}{{.Path}}{{end}}|{{join .Imports " "}}`)
 }
 
 // goModuleEdges lists which module imports which among the packages the non-test build
@@ -403,7 +465,7 @@ var goModuleEdges = func(dir string) (map[string][]string, error) {
 		go func() {
 			defer wg.Done()
 
-			out, err := moduleEdgesCmd(dir, p).Output()
+			out, err := runGoList(moduleEdgesCmd, dir, p)
 			results[i] = result{out, err}
 		}()
 	}
@@ -412,9 +474,9 @@ var goModuleEdges = func(dir string) (map[string][]string, error) {
 
 	edges := map[string]map[string]bool{}
 
-	for i, r := range results {
+	for _, r := range results {
 		if r.err != nil {
-			return nil, fmt.Errorf("go list -deps (%s/%s): %w", goPlatforms[i][0], goPlatforms[i][1], r.err)
+			return nil, r.err
 		}
 
 		moduleOf := map[string]string{}

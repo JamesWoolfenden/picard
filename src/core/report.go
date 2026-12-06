@@ -54,7 +54,7 @@ func (r Report) AlertCount() int {
 // WriteTable writes the human-readable summary: one line per fix, then the reasoning.
 func (r Report) WriteTable(w io.Writer) error {
 	if len(r.Findings) == 0 {
-		_, err := fmt.Fprintf(w, "%s: no known advisories against locked packages\n", r.Project)
+		_, err := fmt.Fprintf(w, "%s: no known advisories against locked packages\n", cell(r.Project))
 
 		return err
 	}
@@ -81,7 +81,7 @@ func (r Report) WriteTable(w io.Writer) error {
 			verb(fixable, "fixes", "fix"), fixable, unfixed, verb(unfixed, "has", "have"))
 	}
 
-	fmt.Fprintf(w, "%s: %s across %s - %s\n\n", r.Project, plural(r.AlertCount(), "advisory"),
+	fmt.Fprintf(w, "%s: %s across %s - %s\n\n", cell(r.Project), plural(r.AlertCount(), "advisory"),
 		plural(len(r.Findings), "package"), upgrades)
 
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
@@ -103,7 +103,7 @@ func (r Report) WriteTable(w io.Writer) error {
 			fix = "-"
 		}
 
-		row := fmt.Sprintf("%s\t%s\t%s\t%s\t%s\t%d\t%s", f.Verdict, f.Package, f.Version, fix,
+		row := fmt.Sprintf("%s\t%s\t%s\t%s\t%s\t%d\t%s", f.Verdict, cell(f.Package), cell(f.Version), cell(fix),
 			f.Severity, len(f.Advisories), yesNo(f.DirectImport))
 		if coverage {
 			row += "\t" + string(f.Executed)
@@ -137,7 +137,7 @@ func (r Report) WriteTable(w io.Writer) error {
 // writeFindingReasons writes a package's verdict and reason, then any of its advisories
 // still needing action whose reasoning differs - the rest are just listed.
 func writeFindingReasons(w io.Writer, f Finding, width int) {
-	heading := fmt.Sprintf("\n%s %s - %s", f.Package, f.Version, f.Verdict)
+	heading := fmt.Sprintf("\n%s %s - %s", cell(f.Package), cell(f.Version), f.Verdict)
 	if len(f.Advisories) > 1 {
 		heading += " (" + plural(len(f.Advisories), "advisory") + ": " + verdictCounts(f.Advisories) + ")"
 	}
@@ -162,7 +162,7 @@ func writeFindingReasons(w io.Writer, f Finding, width int) {
 			continue
 		}
 
-		fmt.Fprintf(w, "  - %s (%s) %s:\n", a.ID, a.Severity, a.Verdict)
+		fmt.Fprintf(w, "  - %s (%s) %s:\n", cell(a.ID), cell(a.Severity), a.Verdict)
 		fmt.Fprint(w, wrap(a.Reason, "      ", width))
 	}
 
