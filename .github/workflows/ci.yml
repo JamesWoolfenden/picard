@@ -4,7 +4,8 @@ on:
     branches:
       - master
   pull_request:
-permissions: read-all
+permissions:
+  contents: read
 env:
   GITHUB_TOKEN: ${{ github.token }}
   GOTOOLCHAIN: auto
